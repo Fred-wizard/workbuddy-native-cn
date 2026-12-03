@@ -91,6 +91,7 @@ for await (const line of read) {
       body: JSON.stringify({method: 'tools/call', params: {name: 'read_marker', arguments: {}}}),
     });
     const value = await result.json();
+    if(process.env.CODEBUDDY_AUTH_TOKEN==='fixture-auth-fails-after-tool'){output({type:'result',subtype:'error_during_execution',is_error:true,errors:['401 invalid token']});continue;}
     if(process.env.CODEBUDDY_AUTH_TOKEN==='fixture-quota-eof'){process.stderr.write('14018 credits exhausted\n');process.exit(1);}
     if(process.env.CODEBUDDY_AUTH_TOKEN==='fixture-rate-after-quota-log'){output({type:'result',subtype:'error_during_execution',is_error:true,errors:['429 rate limit']});continue;}
     if(value.content?.[0]?.text==='QUOTA_AFTER_TOOL') {

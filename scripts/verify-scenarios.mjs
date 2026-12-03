@@ -26,6 +26,7 @@ const env = {
 };
 const files = [
   'test/lifecycle-scenarios.test.mjs',
+  'test/auth-recovery.test.mjs',
   'test/cross-account-receipt.test.mjs',
   'test/session-ledger.test.mjs',
   'test/dispatch-contract.test.mjs',

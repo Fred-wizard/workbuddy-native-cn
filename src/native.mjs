@@ -370,9 +370,9 @@ class NativeSession {
     this.manager.trace({event:'native_terminal_result',chat:this.key,operationId:this.operation?.id??null,generation:this.generation,nativeSessionId:this.nativeId,success:!item.is_error&&item.subtype==='success'});
     if(item.is_error||item.subtype!=='success'){
       const error=nativeError(item,this.stderr);
-      if(error.code==='upstream_quota'&&this.store&&this.operation){
+      if(this.store&&this.operation){
         this.completing=true;this.operation.nativeEvidence={kind:'cli_result_error',code:error.code,status:error.status,observedAt:new Date().toISOString(),receiptAcknowledgement:null};
-        await this.store.record(this.operation);await this.store.quotaHandoff(this.operation);this.completing=false;
+        await this.store.record(this.operation);if(error.code==='upstream_quota')await this.store.quotaHandoff(this.operation);this.completing=false;
       }
       return this.fail(error,true);
     }
@@ -589,6 +589,7 @@ export function createNativeBridge(site,{cli=sourceCli,stateRoot,trace=()=>{}}={
       }
       const foreignReceipt=result=>{
         const receipt=consumed.get(result.id);
+        if(receipt?.key===key&&receipt.reconciledForContext)return false;
         return receipt&&(!namedScope||receipt.scope!==scope||!manager.quotaEnded.has(receipt.key));
       };
       if(manager.sessions.has(key)||spec.results.some(result=>manager.calls.has(result.id)||foreignReceipt(result))||!completedToolRound(spec)) {
