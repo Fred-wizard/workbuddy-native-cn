@@ -1,0 +1,25 @@
+{
+  "name": "workbuddy-native-cn",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    ".": "./opencode.mjs"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Fred-wizard/workbuddy-native-cn.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test",
+    "upstream": "node scripts/check-upstream.mjs"
+  },
+  "dependencies": {
+    "@magpie-community/opencode-workbuddy-auth": "0.2.51",
+    "@tencent-ai/codebuddy-code": "2.188.1"
+  }
+}

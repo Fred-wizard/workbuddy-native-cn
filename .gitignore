@@ -1,0 +1,8 @@
+node_modules/
+.npm-cache/
+.env
+.env.*
+*.log
+*.zip
+*.tgz
+credentials.json
