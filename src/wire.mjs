@@ -95,12 +95,12 @@ export function parseRequest(url, raw){
     messages,system,tools,effort,results,resultContext,maxTokens,thinking};
 }
 
-function sanitizeUsage(u) {
-  if(!u||!Number.isFinite(u.input_tokens)||!Number.isFinite(u.output_tokens))return undefined;
+export function sanitizeUsage(u) {
+  if(!u||!Number.isFinite(u.input_tokens)||u.input_tokens<0||!Number.isFinite(u.output_tokens)||u.output_tokens<0)return undefined;
   return {
     input_tokens:u.input_tokens,output_tokens:u.output_tokens,
-    cache_read_input_tokens:Number(u.cache_read_input_tokens)||0,
-    cache_creation_input_tokens:Number(u.cache_creation_input_tokens)||0,
+    cache_read_input_tokens:Number.isFinite(u.cache_read_input_tokens)?Math.max(0,u.cache_read_input_tokens):0,
+    cache_creation_input_tokens:Number.isFinite(u.cache_creation_input_tokens)?Math.max(0,u.cache_creation_input_tokens):0,
   };
 }
 

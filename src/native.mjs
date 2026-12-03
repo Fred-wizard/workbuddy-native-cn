@@ -5,9 +5,10 @@ import { createRequire } from 'node:module';
 import { createInterface } from 'node:readline';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, basename, dirname, join, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { packResponse, parseRequest } from './wire.mjs';
+import { packResponse, parseRequest, sanitizeUsage } from './wire.mjs';
+import { createSessionStore } from './session-store.mjs';
 
 const require = createRequire(import.meta.url);
 const relay = fileURLToPath(new URL('./relay.mjs', import.meta.url));
@@ -15,7 +16,15 @@ const idleMs = 5 * 60_000;
 const turnMs = 3 * 60_000;
 const toolBatchMs = 80;
 const maxSessions = 12;
+const maxConsumedCalls = 2048;
+const maxFinishedTurns = 128;
 const hash = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+const emptyUsage = sanitizeUsage({input_tokens:0, output_tokens:0});
+const outcomeUnknown = () => new BridgeError(409,'native_turn_outcome_unknown','The previous native turn has no confirmed completion. Check its result before retrying.');
+
+function usageDifference(total, previous) {
+  return Object.fromEntries(Object.entries(total).map(([field, value]) => [field, Math.max(0, value - previous[field])]));
+}
 
 export class BridgeError extends Error {
   constructor(status, code, message) {
@@ -90,22 +99,45 @@ function requestBody(req) {
 }
 
 class NativeSession {
-  constructor(manager, key, spec) {
+  constructor(manager, key, spec, runtimeKey, durable) {
     this.manager=manager;
     this.key=key;
     this.spec=spec;
+    this.runtimeKey=runtimeKey;
+    this.durable=durable;
     this.pending=new Map();
     this.queued=[];
     this.secret=randomBytes(24).toString('hex');
     this.history=null;
     this.toolRound=false;
+    this.sessionUsage=emptyUsage;
+    this.finishedTurns=new Set();
   }
-  async start(auth) {
+  async start(auth,recoveredResults) {
     const { spec }=this;
-    this.dir=await mkdtemp(join(tmpdir(),'wb-native-'));
     try {
+      if(this.durable) {
+        this.store=await this.manager.store.open(this.key);
+        const {checkpoint,inFlight}=this.store;
+        if(inFlight) throw outcomeUnknown();
+        if(recoveredResults?.some(result=>checkpoint?.receipts?.includes(result.id))) {
+          throw new BridgeError(409,'tool_result_already_consumed','WorkBuddy already accepted this tool result.');
+        }
+        this.dir=this.store.dir;
+        this.nativeId=randomUUID();
+        if(!recoveredResults&&checkpoint?.version===1&&/^[a-f0-9-]{36}$/i.test(checkpoint.sessionId)
+           &&Number.isSafeInteger(checkpoint.length)&&checkpoint.length>0&&checkpoint.length<spec.messages.length
+           &&hash(spec.messages.slice(0,checkpoint.length))===checkpoint.digest) {
+          this.nativeId=checkpoint.sessionId;
+          this.history=spec.messages.slice(0,checkpoint.length);
+          this.sessionUsage=sanitizeUsage(checkpoint.sessionUsage);
+          this.finishedTurns=new Set(checkpoint.finishedTurns??[]);
+          this.resuming=true;
+        }
+      } else this.dir=await mkdtemp(join(tmpdir(),'wb-native-'));
+      this.runtimeDir=this.durable?await mkdtemp(join(tmpdir(),'wb-native-')):this.dir;
       const profile=join(this.dir,'profile'), cwd=join(this.dir,'workspace');
-      await mkdir(profile);await mkdir(cwd);
+      await mkdir(profile,{recursive:true});await mkdir(cwd,{recursive:true});
       const env=credentialEnv(this.manager.site,auth,profile);
       if(spec.maxTokens)env.CODEBUDDY_CODE_MAX_OUTPUT_TOKENS=String(spec.maxTokens);
       this.server=createServer((req,res)=>this.onTool(req,res));
@@ -114,7 +146,7 @@ class NativeSession {
         this.server.listen(0,'127.0.0.1',ok);
       });
       const node=process.env.MAGPIE_WORKBUDDY_NODE||'node';
-      const mcp=join(this.dir,'mcp.json');
+      const mcp=join(this.runtimeDir,'mcp.json');
       const addr='http://127.0.0.1:'+this.server.address().port;
       await writeFile(mcp,JSON.stringify({mcpServers:spec.tools.length?{relay:{
         type:'stdio',command:node,args:[relay,addr,this.secret],alwaysLoad:true,
@@ -122,12 +154,14 @@ class NativeSession {
       const args=[this.manager.cli(),'-p','--input-format','stream-json','--output-format','stream-json',
         '--include-partial-messages','--verbose','--model',spec.model,'--fallback-model',spec.model,
         '--permission-mode','dontAsk','--tools','','--strict-mcp-config','--mcp-config',mcp,
-        '--setting-sources','','--no-session-persistence'];
+        '--setting-sources',''];
+      if(this.durable) args.push(this.resuming?'--resume':'--session-id',this.nativeId,'--replay-user-messages');
+      else args.push('--no-session-persistence');
       if(spec.tools.length)args.push('--allowedTools',spec.tools.map(x=>'mcp__relay__'+x.name).join(','));
       if(spec.effort)args.push('--effort',spec.effort);
       if(spec.thinking==='disabled')env.MAX_THINKING_TOKENS='0';
       if(spec.system){
-        const systemFile=join(this.dir,'instructions.txt');
+        const systemFile=join(this.runtimeDir,'instructions.txt');
         await writeFile(systemFile,spec.system);
         args.push('--system-prompt-file',systemFile);
       }
@@ -136,7 +170,7 @@ class NativeSession {
       this.stderr='';
       this.child.stderr.on('data',b=>{this.stderr=(this.stderr+String(b)).slice(-6000);});
       const lines=createInterface({input:this.child.stdout});
-      lines.on('line',l=>{let item;try{item=JSON.parse(l);}catch{return;}this.onEvent(item);});
+      lines.on('line',l=>{let item;try{item=JSON.parse(l);}catch{return;}void this.onEvent(item).catch(()=>this.fail(outcomeUnknown()));});
       this.child.once('error',()=>this.fail(new BridgeError(503,'native_cli_unavailable','Could not start the official WorkBuddy CLI.')));
       this.child.once('close',()=>{if(!this.closed)this.fail(nativeError(null,this.stderr));});
     } catch(e) {
@@ -165,19 +199,55 @@ class NativeSession {
   }
   scheduleTools() {
     if(!this.view||!this.queued.length||this.toolTimer)return;
-    this.toolTimer=setTimeout(()=>{
-      this.toolTimer=null;
-      if(!this.view||!this.queued.length)return;
+    this.toolTimer=setTimeout(async ()=>{
+      if(!this.view||!this.queued.length){this.toolTimer=null;return;}
       const calls=this.queued.splice(0);
+      if(this.store) {
+        try {
+          this.operation.phase='awaiting_tools';
+          this.operation.tools=calls.map(call=>call.id);
+          await this.store.record(this.operation);
+        } catch { this.fail(outcomeUnknown());return; }
+        if(!this.view||this.closed){this.toolTimer=null;return;}
+      }
+      this.toolTimer=null;
       for(const c of calls){c.sent=true;this.view.tool(c);}
       this.toolRound=true;
       this.history=[...this.spec.messages,this.view.assistant()];
       this.finishView('tool_calls');
     },toolBatchMs);
   }
-  begin(spec,signal) {
+  async begin(spec,signal,recoveredResults) {
     if(this.closed)throw new BridgeError(409,'native_session_closed','WorkBuddy session is no longer available.');
-    if(this.view)throw new BridgeError(409,'native_session_busy','A WorkBuddy response is already active.');
+    if(this.view||this.preparing)throw new BridgeError(409,'native_session_busy','A WorkBuddy response is already active.');
+    if(spec.results.length) {
+      const ids=new Set(spec.results.map(x=>x.id));
+      const offered=[...this.pending.values()].filter(c=>c.sent);
+      if(!this.toolRound||ids.size!==spec.results.length||offered.length!==ids.size||offered.some(c=>!ids.has(c.id))){
+        throw new BridgeError(409,'tool_result_mismatch','Tool results must match the active WorkBuddy tool batch.');
+      }
+    }
+    if(signal?.aborted){
+      if(!spec.results.length)this.close();
+      throw new BridgeError(499,'cancelled','Cancelled by the client.');
+    }
+    if(this.store) {
+      this.preparing=true;
+      try {
+        if(spec.results.length) {
+          this.operation.phase='tool_results_received';
+          this.operation.receipts.push(...spec.results.map(result=>result.id));
+          await this.store.record(this.operation);
+        } else {
+          this.operation={version:1,id:randomUUID(),sessionId:this.nativeId,phase:'submitting',
+            receipts:(recoveredResults??[]).map(result=>result.id)};
+          await this.store.reserve(this.operation);
+          if(signal?.aborted){await this.store.release();this.operation=null;}
+        }
+      } catch {this.close();throw outcomeUnknown();}
+      finally {this.preparing=false;}
+    }
+    if(!this.view&&signal?.aborted){this.close();throw new BridgeError(499,'cancelled','Cancelled by the client.');}
     this.spec=spec;
     clearTimeout(this.expire);
     this.view=packResponse(spec,()=>this.close());
@@ -189,17 +259,12 @@ class NativeSession {
     this.expire=setTimeout(()=>this.fail(new BridgeError(504,'native_timeout','WorkBuddy CLI did not finish the turn in time.')),turnMs);
     this.expire.unref?.();
     if(spec.results.length) {
-      const ids=new Set(spec.results.map(x=>x.id));
-      const offered=[...this.pending.values()].filter(c=>c.sent);
-      if(!this.toolRound||ids.size!==spec.results.length||offered.length!==ids.size||offered.some(c=>!ids.has(c.id))){
-        this.fail(new BridgeError(409,'tool_result_mismatch','Tool results must match the active WorkBuddy tool batch.'));
-        return view.response;
-      }
       const lastResult=spec.results.at(-1);
       for(const item of spec.results){
         const call=this.pending.get(item.id);
         this.pending.delete(item.id);
         this.manager.calls.delete(item.id);
+        this.manager.rememberConsumed(item.id,this.key,this.scope);
         const context=item===lastResult&&spec.resultContext.length
           ? [{type:'text',text:'Additional context supplied by the caller for this tool round:'},...spec.resultContext]
           : [];
@@ -210,18 +275,30 @@ class NativeSession {
       this.scheduleTools();
     } else {
       this.toolRound=false;
+      this.turnUsage={requestId:null,total:null,reported:emptyUsage};
       const prompt=this.history ? spec.messages.slice(this.history.length)
         : spec.messages.length===1 ? spec.messages : [{role:'user',content:
           'Continue this conversation using the following client-supplied transcript. Earlier actions are historical.\n'+JSON.stringify(spec.messages)}];
       const parts=prompt.flatMap(x=>typeof x.content==='string'?[{type:'text',text:x.content}]:x.content);
-      this.child.stdin.write(JSON.stringify({type:'user',session_id:'',message:{role:'user',content:parts},parent_tool_use_id:null})+'\n');
+      const packet=JSON.stringify({type:'user',session_id:'',message:{role:'user',content:parts},parent_tool_use_id:null});
+      this.manager.trace({event:'prompt_submitted',resumed:!!this.resuming,addedMessages:prompt.length,
+        historicalMessages:this.history?0:Math.max(0,spec.messages.length-1),bytes:Buffer.byteLength(packet)});
+      this.child.stdin.write(packet+'\n');
     }
     return view.response;
   }
-  onEvent(item) {
+  async onEvent(item) {
     if(this.closed)return;
     if(item.type==='system'&&item.subtype==='init'&&item.model!==this.spec.model){
       return this.fail(new BridgeError(502,'native_model_mismatch','The official CLI did not select the requested WorkBuddy model.'));
+    }
+    if(item.type==='system'&&item.subtype==='init'&&this.durable&&item.session_id!==this.nativeId) {
+      return this.fail(new BridgeError(409,'native_session_mismatch','WorkBuddy CLI did not confirm the requested session.'));
+    }
+    if(this.resuming&&item.type==='user'&&item.isReplay===true){this.resuming=false;}
+    if(this.resuming&&item.type==='result'&&!item.is_error&&!item._meta?.['codebuddy.ai/turnUsage']) return;
+    if(item.type==='system'&&item.subtype==='usage_update') {
+      this.readTurnUsage(item._meta?.['codebuddy.ai/turnUsage']);
     }
     if(!this.view)return;
     const event=item.event;
@@ -230,17 +307,56 @@ class NativeSession {
       if(event.delta?.type==='thinking_delta')this.view.delta('thinking',event.delta.thinking);
       if(event.delta?.type==='signature_delta')this.view.signature(event.delta.signature);
     }
-    if(item.type!=='result')return;
+    if(item.type!=='result'||this.completing)return;
     if(item.is_error||item.subtype!=='success')return this.fail(nativeError(item,this.stderr));
     if(this.pending.size)return this.fail(new BridgeError(502,'native_tool_state','WorkBuddy ended while a relay tool was pending.'));
     if(!this.view.text&&typeof item.result==='string')this.view.delta('text',item.result);
-    this.view.usage(item.usage);
+    this.readTurnUsage(item._meta?.['codebuddy.ai/turnUsage']);
+    const cumulative=sanitizeUsage(item.usage);
+    if(!this.turnUsage.total&&cumulative&&this.sessionUsage) {
+      this.turnUsage.total=usageDifference(cumulative,this.sessionUsage);
+    }
+    this.sessionUsage=cumulative;
+    if(this.turnUsage.requestId) {
+      this.finishedTurns.add(this.turnUsage.requestId);
+      if(this.finishedTurns.size>maxFinishedTurns) this.finishedTurns.delete(this.finishedTurns.values().next().value);
+    }
     this.history=[...this.spec.messages,this.view.assistant()];
     this.toolRound=false;
+    if(this.store&&this.operation) {
+      this.completing=true;
+      const checkpoint={version:1,sessionId:this.nativeId,operationId:this.operation.id,length:this.history.length,
+        digest:hash(this.history),sessionUsage:this.sessionUsage,finishedTurns:[...this.finishedTurns],
+        receipts:[...(this.store.checkpoint?.receipts??[]),...this.operation.receipts].slice(-maxConsumedCalls)};
+      this.operation.phase='cli_finished';
+      await this.store.record(this.operation);
+      this.manager.trace({event:'before_checkpoint'});
+      await this.store.finish(checkpoint);
+      this.store.checkpoint=checkpoint;
+      this.operation=null;
+      this.completing=false;
+      if(this.closed)return;
+    }
     this.finishView('stop');
+    this.turnUsage=null;
+  }
+  readTurnUsage(frame){
+    if(frame?.version!==1||frame.scope!=='turn'||!['stage','snapshot'].includes(frame.kind)
+       ||typeof frame.requestId!=='string'||this.finishedTurns.has(frame.requestId)||!this.turnUsage) return;
+    if(this.resuming&&frame.kind==='snapshot')return;
+    const usage=sanitizeUsage(frame.total?.usage);
+    if(!usage||this.turnUsage.requestId&&this.turnUsage.requestId!==frame.requestId) return;
+    this.turnUsage.requestId=frame.requestId;
+    const previous=this.turnUsage.total??emptyUsage;
+    this.turnUsage.total=Object.fromEntries(Object.entries(usage).map(([field,value])=>[field,Math.max(value,previous[field])]));
   }
   finishView(reason){
     const view=this.view;
+    const usage=this.turnUsage;
+    if(view&&usage?.total) {
+      view.usage(usageDifference(usage.total,usage.reported));
+      usage.reported=usage.total;
+    }
     this.releaseView();
     view?.finish(reason);
     this.expire=setTimeout(()=>this.close(),idleMs);
@@ -253,7 +369,18 @@ class NativeSession {
     this.signal=null;
   }
   fail(error){
+    if(error.code==='upstream_quota') this.manager.quotaEnded.add(this.key);
     this.view?.error(error);
+    this.close();
+  }
+  async shutdown(){
+    if(this.child&&this.child.exitCode===null&&this.child.signalCode===null) {
+      let timer;
+      const exited=new Promise(resolve=>this.child.once('close',resolve));
+      this.child.stdin.end();
+      await Promise.race([exited,new Promise(resolve=>{timer=setTimeout(resolve,1500)})]);
+      clearTimeout(timer);
+    }
     this.close();
   }
   close(){
@@ -269,8 +396,8 @@ class NativeSession {
     this.child?.kill();
     this.server?.closeAllConnections();
     this.server?.close();
-    if(this.dir&&dirname(resolve(this.dir))===resolve(tmpdir())&&basename(this.dir).startsWith('wb-native-')) {
-      rm(this.dir,{recursive:true,force:true,maxRetries:3}).catch(()=>{});
+    if(this.runtimeDir&&dirname(resolve(this.runtimeDir))===resolve(tmpdir())&&basename(this.runtimeDir).startsWith('wb-native-')) {
+      rm(this.runtimeDir,{recursive:true,force:true,maxRetries:3}).catch(()=>{});
     }
   }
 }
@@ -289,46 +416,74 @@ function completedToolRound(spec) {
     && calls.every(call=>typeof call.id==='string'&&call.id&&results.has(call.id));
 }
 
-export function createNativeBridge(site,{cli=sourceCli}={}) {
-  const manager={site,cli,sessions:new Map(),calls:new Map()};
+export function createNativeBridge(site,{cli=sourceCli,stateRoot,trace=()=>{}}={}) {
+  const consumed=new Map();
+  const root=stateRoot??(cli===sourceCli?join(process.env.XDG_STATE_HOME||join(homedir(),'.local','state'),'magpie','workbuddy-native',site):null);
+  const manager={site,cli,trace,store:root?createSessionStore(root):null,sessions:new Map(),calls:new Map(),quotaEnded:new Set(),rememberConsumed(id,key,scope){
+    consumed.set(id,{key,scope});
+    if(consumed.size>maxConsumedCalls) consumed.delete(consumed.keys().next().value);
+  }};
   async function nativeFetch(input,init,auth){
     const request=input instanceof Request?input:null;
     const url=request?.url??String(input);
     const headers=new Headers(init?.headers??request?.headers);
     const signal=init?.signal??request?.signal;
+    if(signal?.aborted)throw new BridgeError(499,'cancelled','Cancelled by the client.');
     let spec=parseRequest(url,init?.body??await request?.clone().text());
     const identity=hash(site,auth?.uid,auth?.domain,auth?.enterpriseId,auth?.access??auth?.key);
-    const scope=headers.get('x-magpie-workbuddy-session')||headers.get('x-magpie-session')
-      ||headers.get('x-session-id')||hash(spec.system,spec.messages[0]);
-    const key=hash(identity,scope,spec.model,spec.effort,spec.system,spec.maxTokens,spec.thinking);
+    const namedScope=headers.get('x-magpie-workbuddy-session')||headers.get('x-magpie-session')||headers.get('x-session-id');
+    const scope=namedScope||hash(spec.system,spec.messages[0]);
+    const durable=!!(manager.store&&namedScope&&auth?.uid&&auth.type==='oauth');
+    const runtimeKey=hash(identity,spec.model,spec.effort,spec.system,spec.maxTokens,spec.thinking,spec.tools);
+    const key=durable?hash(site,auth.uid,auth.domain,auth.enterpriseId,scope)
+      :hash(identity,scope,spec.model,spec.effort,spec.system,spec.maxTokens,spec.thinking);
+    let recoveredResults;
     if(spec.results.length) {
       const session=manager.calls.get(spec.results[0].id);
       if(session?.key===key&&spec.results.every(result=>manager.calls.get(result.id)===session)
-         && hash(session.spec.tools)===hash(spec.tools)&&prefix(session.history,spec.messages)) {
-        return session.begin(spec,signal);
+         && (namedScope||prefix(session.history,spec.messages))) {
+        // Explicit session identity and live call ownership survive client-side
+        // history pruning. Full history still gates native session restoration.
+        // The CLI keeps the tools advertised when this turn began. The next
+        // user turn will compare its tool list before reusing this session.
+        return session.begin({...spec,model:session.spec.model,tools:session.spec.tools},signal);
       }
       // After a restart, completed calls supplied in the transcript can be used as
       // context even though their original CLI is gone. Never reassign a live call.
-      if(manager.sessions.has(key)||spec.results.some(result=>manager.calls.has(result.id))||!completedToolRound(spec)) {
+      if(spec.results.some(result=>consumed.get(result.id)?.key===key)) {
+        throw new BridgeError(409,'tool_result_already_consumed','WorkBuddy already accepted this tool result.');
+      }
+      const foreignReceipt=result=>{
+        const receipt=consumed.get(result.id);
+        return receipt&&(!namedScope||receipt.scope!==scope||!manager.quotaEnded.has(receipt.key));
+      };
+      if(manager.sessions.has(key)||spec.results.some(result=>manager.calls.has(result.id)||foreignReceipt(result))||!completedToolRound(spec)) {
         throw new BridgeError(409,'tool_result_mismatch','Tool result is outside the active WorkBuddy session.');
       }
+      recoveredResults=spec.results;
       spec={...spec,results:[],resultContext:[]};
     }
     let session=manager.sessions.get(key);
-    if(session?.view||session?.toolRound||session?.starting)throw new BridgeError(409,'native_session_busy','A WorkBuddy response is already active.');
-    if(session&&(!prefix(session.history,spec.messages)||hash(session.spec.tools)!==hash(spec.tools))) {
-      session.close();
+    if(session?.view||session?.toolRound||session?.starting||session?.preparing)throw new BridgeError(409,'native_session_busy','A WorkBuddy response is already active.');
+    if(session&&(!prefix(session.history,spec.messages)||session.runtimeKey!==runtimeKey)) {
+      session.starting=true;
+      await session.shutdown();
       session=null;
     }
     if(!session){
       if(manager.sessions.size>=maxSessions)throw new BridgeError(429,'native_pool_busy','The WorkBuddy CLI process pool is full.');
-      session=new NativeSession(manager,key,spec);
+      session=new NativeSession(manager,key,spec,runtimeKey,durable);
+      session.scope=scope;
       session.starting=true;
       manager.sessions.set(key,session);
-      await session.start(auth);
+      await session.start(auth,recoveredResults);
       session.starting=false;
     }
-    return session.begin(spec,signal);
+    const response=await session.begin(spec,signal,recoveredResults);
+    if(recoveredResults&&!signal?.aborted) {
+      for(const result of recoveredResults) manager.rememberConsumed(result.id,key,scope);
+    }
+    return response;
   }
   nativeFetch.close=()=>{for(const session of manager.sessions.values())session.close();};
   return nativeFetch;
