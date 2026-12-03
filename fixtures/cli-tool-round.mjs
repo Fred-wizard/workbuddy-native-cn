@@ -36,6 +36,14 @@ for await (const line of read) {
   const turn = ++turns;
   const transcript = input.message.content[0]?.text;
   if(nativeId)output({type:'user',isReplay:true});
+  if(transcript==='Fail before tools with 429.') {
+    output({type:'result',subtype:'error_during_execution',is_error:true,errors:['429 rate limit']});
+    continue;
+  }
+  if(transcript==='Exit without terminal frame.') {
+    process.stderr.write('429 rate limit');
+    process.exit(1);
+  }
   if (transcript === 'Wait until cancelled.') {
     await new Promise(() => {});
   }
@@ -48,7 +56,7 @@ for await (const line of read) {
     continue;
   }
   if (transcript?.includes('Earlier actions are historical.')) {
-    output({type: 'result', subtype: 'success', result: JSON.stringify({turn, transcript, tools: await toolNames()})});
+    output({type: 'result', subtype: 'success', result: JSON.stringify({turn, nativeId, transcript, tools: await toolNames()})});
     continue;
   }
   if (turn === 1) {
