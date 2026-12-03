@@ -113,11 +113,16 @@ class NativeSession {
     this.sessionUsage=emptyUsage;
     this.finishedTurns=new Set();
   }
-  async start(auth,recoveredResults) {
+  async start(auth,recoveredResults,signal) {
     const { spec }=this;
+    const active=()=>{
+      if(this.closed||this.manager.closed||signal?.aborted)throw new BridgeError(499,'cancelled','Cancelled before the official WorkBuddy CLI started.');
+    };
     try {
+      active();
       if(this.durable) {
         this.store=await this.manager.store.open(this.key);
+        active();
         const {checkpoint,inFlight}=this.store;
         if(inFlight) throw outcomeUnknown();
         if(recoveredResults?.some(result=>checkpoint?.receipts?.includes(result.id))) {
@@ -135,9 +140,12 @@ class NativeSession {
           this.resuming=true;
         }
       } else this.dir=await mkdtemp(join(tmpdir(),'wb-native-'));
+      active();
       this.runtimeDir=this.durable?await mkdtemp(join(tmpdir(),'wb-native-')):this.dir;
+      active();
       const profile=join(this.dir,'profile'), cwd=join(this.dir,'workspace');
       await mkdir(profile,{recursive:true});await mkdir(cwd,{recursive:true});
+      active();
       const env=credentialEnv(this.manager.site,auth,profile);
       if(spec.maxTokens)env.CODEBUDDY_CODE_MAX_OUTPUT_TOKENS=String(spec.maxTokens);
       this.server=createServer((req,res)=>this.onTool(req,res));
@@ -145,6 +153,7 @@ class NativeSession {
         this.server.once('error',reject);
         this.server.listen(0,'127.0.0.1',ok);
       });
+      active();
       const node=process.env.MAGPIE_WORKBUDDY_NODE||'node';
       const mcp=join(this.runtimeDir,'mcp.json');
       const addr='http://127.0.0.1:'+this.server.address().port;
@@ -165,6 +174,7 @@ class NativeSession {
         await writeFile(systemFile,spec.system);
         args.push('--system-prompt-file',systemFile);
       }
+      active();
       this.child=spawn(node,args,{cwd,env,stdio:['pipe','pipe','pipe'],windowsHide:true});
       this.child.stdin.on('error',()=>{});
       this.stderr='';
@@ -242,12 +252,21 @@ class NativeSession {
           this.operation={version:1,id:randomUUID(),sessionId:this.nativeId,phase:'submitting',
             receipts:(recoveredResults??[]).map(result=>result.id)};
           await this.store.reserve(this.operation);
-          if(signal?.aborted){await this.store.release();this.operation=null;}
+          this.manager.trace({event:'turn_reserved'});
         }
       } catch {this.close();throw outcomeUnknown();}
       finally {this.preparing=false;}
     }
-    if(!this.view&&signal?.aborted){this.close();throw new BridgeError(499,'cancelled','Cancelled by the client.');}
+    if(this.closed||this.manager.closed||signal?.aborted){
+      const reserved=this.store&&this.operation?.phase==='submitting'
+        &&!this.operation.receipts.length&&!this.operation.tools?.length;
+      this.close();
+      if(reserved){
+        try {await this.store.release();this.operation=null;}
+        catch {throw outcomeUnknown();}
+      }
+      throw new BridgeError(499,'cancelled','Cancelled by the client.');
+    }
     this.spec=spec;
     clearTimeout(this.expire);
     this.view=packResponse(spec,()=>this.fail(new BridgeError(499,'cancelled','Cancelled by the client.')));
@@ -283,6 +302,7 @@ class NativeSession {
       const packet=JSON.stringify({type:'user',session_id:'',message:{role:'user',content:parts},parent_tool_use_id:null});
       this.manager.trace({event:'prompt_submitted',resumed:!!this.resuming,addedMessages:prompt.length,
         historicalMessages:this.history?0:Math.max(0,spec.messages.length-1),bytes:Buffer.byteLength(packet)});
+      if(this.closed)return view.response;
       this.child.stdin.write(packet+'\n');
     }
     return view.response;
@@ -391,8 +411,9 @@ class NativeSession {
     this.close();
   }
   close(){
-    if(this.closed)return;
+    if(this.closed){this.removeRuntime();return;}
     this.closed=true;
+    this.view?.error(new BridgeError(499,'cancelled','The WorkBuddy session was closed.'));
     this.releaseView();
     clearTimeout(this.toolTimer);
     for(const [id,c] of this.pending){
@@ -403,6 +424,9 @@ class NativeSession {
     this.child?.kill();
     this.server?.closeAllConnections();
     this.server?.close();
+    this.removeRuntime();
+  }
+  removeRuntime(){
     if(this.runtimeDir&&dirname(resolve(this.runtimeDir))===resolve(tmpdir())&&basename(this.runtimeDir).startsWith('wb-native-')) {
       rm(this.runtimeDir,{recursive:true,force:true,maxRetries:3}).catch(()=>{});
     }
@@ -426,7 +450,7 @@ function completedToolRound(spec) {
 export function createNativeBridge(site,{cli=sourceCli,stateRoot,trace=()=>{}}={}) {
   const consumed=new Map();
   const root=stateRoot??(cli===sourceCli?join(process.env.XDG_STATE_HOME||join(homedir(),'.local','state'),'magpie','workbuddy-native',site):null);
-  const manager={site,cli,trace,store:root?createSessionStore(root):null,sessions:new Map(),calls:new Map(),cleanups:new Map(),quotaEnded:new Set(),rememberConsumed(id,key,scope){
+  const manager={site,cli,trace,closed:false,store:root?createSessionStore(root):null,sessions:new Map(),calls:new Map(),cleanups:new Map(),quotaEnded:new Set(),rememberConsumed(id,key,scope){
     consumed.set(id,{key,scope});
     if(consumed.size>maxConsumedCalls) consumed.delete(consumed.keys().next().value);
   }};
@@ -444,7 +468,14 @@ export function createNativeBridge(site,{cli=sourceCli,stateRoot,trace=()=>{}}={
     const runtimeKey=hash(identity,spec.model,spec.effort,spec.system,spec.maxTokens,spec.thinking,spec.tools);
     const key=durable?hash(site,auth.uid,auth.domain,auth.enterpriseId,scope)
       :hash(identity,scope,spec.model,spec.effort,spec.system,spec.maxTokens,spec.thinking);
+    if(manager.closed){
+      if(spec.results.length&&spec.results.every(result=>consumed.get(result.id)?.key===key)){
+        throw new BridgeError(409,'tool_result_already_consumed','WorkBuddy already accepted this tool result.');
+      }
+      throw new BridgeError(499,'cancelled','The WorkBuddy bridge is closed.');
+    }
     await manager.cleanups.get(key);
+    if(manager.closed||signal?.aborted)throw new BridgeError(499,'cancelled','Cancelled before the official WorkBuddy CLI started.');
     let recoveredResults;
     if(spec.results.length) {
       const session=manager.calls.get(spec.results[0].id);
@@ -484,7 +515,7 @@ export function createNativeBridge(site,{cli=sourceCli,stateRoot,trace=()=>{}}={
       session.scope=scope;
       session.starting=true;
       manager.sessions.set(key,session);
-      await session.start(auth,recoveredResults);
+      await session.start(auth,recoveredResults,signal);
       session.starting=false;
     }
     const response=await session.begin(spec,signal,recoveredResults);
@@ -493,6 +524,6 @@ export function createNativeBridge(site,{cli=sourceCli,stateRoot,trace=()=>{}}={
     }
     return response;
   }
-  nativeFetch.close=()=>{for(const session of manager.sessions.values())session.close();};
+  nativeFetch.close=()=>{manager.closed=true;for(const session of manager.sessions.values())session.close();};
   return nativeFetch;
 }
