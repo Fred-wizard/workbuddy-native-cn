@@ -39,3 +39,17 @@ CLI 会话存档包含任务内容，请按账号和区服保留和清理。索�
 模型外层适配来自 [Magpie 社区 WorkBuddy 插件](https://github.com/magpie-community/plugins/tree/main/packages/workbuddy)。官方 CLI 行为参见 [WorkBuddy Headless 文档](https://www.workbuddy.ai/docs/cli/headless)。
 
 请遵循 WorkBuddy 对账号、地区和套餐权益的说明。
+
+## DSH 会话标识
+
+DSH 通过 [会话请求头插件](integrations/dsh-magpie-session.mjs) 向本机 3425 端口的 Magpie 传递稳定聊天 ID。普通对话与工具回传使用原始 ID，新聊天独立；压缩请求使用独立的 `dsh-compaction:` 前缀，避免占用主会话的活动工具轮。只需在 DSH 安装一次，同样适用于 Qoder。
+
+将实际插件的绝对文件 URL 加到 DSH profile 的 `cordis.patch.yml`：
+
+```yaml
+- insert:
+    - id: magpie-session-identity
+      name: file:///your-checkout/integrations/dsh-magpie-session.mjs
+```
+
+该钩子使用 `llm-pi-ai/request-headers`，不改动模型选择、工具权限或默认供应商。只适用于支持该钩子的 DSH 版本。
