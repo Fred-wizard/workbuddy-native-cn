@@ -84,10 +84,15 @@ export function parseRequest(url, raw){
   const maxTokens=body.max_completion_tokens??body.max_tokens;
   if(maxTokens!==undefined&&(!Number.isSafeInteger(maxTokens)||maxTokens<1))throw invalid('Invalid maximum output token limit.');
   const thinking=body.thinking?.type==='disabled'||body.enable_thinking===false||thinkingOff?'disabled':'';
-  const results=[];
-  for(let i=messages.length-1; i>=0&&messages[i].role==='tool';i--)results.unshift(messages[i]);
+  // DSH can place fresh workspace context around the tool results for a round.
+  // Results from before the most recent assistant message belong to older rounds.
+  const latestRound=messages.slice(messages.findLastIndex(message=>message.role==='assistant')+1);
+  const results=latestRound.filter(message=>message.role==='tool');
+  const resultContext=results.length
+    ? latestRound.filter(message=>message.role==='user').flatMap(message=>message.content)
+    : [];
   return {wire,model:body.model,stream:body.stream===true,streamUsage:body.stream_options?.include_usage===true,
-    messages,system,tools,effort,results,maxTokens,thinking};
+    messages,system,tools,effort,results,resultContext,maxTokens,thinking};
 }
 
 function sanitizeUsage(u) {

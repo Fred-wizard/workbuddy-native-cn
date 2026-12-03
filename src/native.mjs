@@ -195,11 +195,17 @@ class NativeSession {
         this.fail(new BridgeError(409,'tool_result_mismatch','Tool results must match the active WorkBuddy tool batch.'));
         return view.response;
       }
+      const lastResult=spec.results.at(-1);
       for(const item of spec.results){
         const call=this.pending.get(item.id);
         this.pending.delete(item.id);
         this.manager.calls.delete(item.id);
-        write(call.res,{content:item.content,isError:item.isError});
+        const context=item===lastResult&&spec.resultContext.length
+          ? [{type:'text',text:'Additional context supplied by the caller for this tool round:'},...spec.resultContext]
+          : [];
+        const content=[...item.content,...context].map(part=>part.type==='image'
+          ? {type:'image',data:part.source.data,mimeType:part.source.media_type} : part);
+        write(call.res,{content,isError:item.isError});
       }
       this.scheduleTools();
     } else {
@@ -275,6 +281,14 @@ function prefix(history, messages) {
   return history&&history.length<messages.length&&hash(history)===hash(messages.slice(0,history.length));
 }
 
+function completedToolRound(spec) {
+  const calls=spec.messages.findLast(message=>message.role==='assistant')?.calls;
+  const results=new Set(spec.results.map(result=>result.id));
+  return calls?.length===spec.results.length&&results.size===calls.length
+    && new Set(calls.map(call=>call.id)).size===calls.length
+    && calls.every(call=>typeof call.id==='string'&&call.id&&results.has(call.id));
+}
+
 export function createNativeBridge(site,{cli=sourceCli}={}) {
   const manager={site,cli,sessions:new Map(),calls:new Map()};
   async function nativeFetch(input,init,auth){
@@ -282,18 +296,23 @@ export function createNativeBridge(site,{cli=sourceCli}={}) {
     const url=request?.url??String(input);
     const headers=new Headers(init?.headers??request?.headers);
     const signal=init?.signal??request?.signal;
-    const spec=parseRequest(url,init?.body??await request?.clone().text());
+    let spec=parseRequest(url,init?.body??await request?.clone().text());
     const identity=hash(site,auth?.uid,auth?.domain,auth?.enterpriseId,auth?.access??auth?.key);
     const scope=headers.get('x-magpie-workbuddy-session')||headers.get('x-magpie-session')
       ||headers.get('x-session-id')||hash(spec.system,spec.messages[0]);
     const key=hash(identity,scope,spec.model,spec.effort,spec.system,spec.maxTokens,spec.thinking);
     if(spec.results.length) {
       const session=manager.calls.get(spec.results[0].id);
-      if(!session||session.key!==key||spec.results.some(x=>manager.calls.get(x.id)!==session)
-         || hash(session.spec.tools)!==hash(spec.tools)||!prefix(session.history,spec.messages)) {
+      if(session?.key===key&&spec.results.every(result=>manager.calls.get(result.id)===session)
+         && hash(session.spec.tools)===hash(spec.tools)&&prefix(session.history,spec.messages)) {
+        return session.begin(spec,signal);
+      }
+      // After a restart, completed calls supplied in the transcript can be used as
+      // context even though their original CLI is gone. Never reassign a live call.
+      if(manager.sessions.has(key)||spec.results.some(result=>manager.calls.has(result.id))||!completedToolRound(spec)) {
         throw new BridgeError(409,'tool_result_mismatch','Tool result is outside the active WorkBuddy session.');
       }
-      return session.begin(spec,signal);
+      spec={...spec,results:[],resultContext:[]};
     }
     let session=manager.sessions.get(key);
     if(session?.view||session?.toolRound||session?.starting)throw new BridgeError(409,'native_session_busy','A WorkBuddy response is already active.');
