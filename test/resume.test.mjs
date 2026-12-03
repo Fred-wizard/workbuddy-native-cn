@@ -62,7 +62,7 @@ for(const wire of ['chat/completions','messages']){
   });
 }
 
-test('disconnect after submission leaves one pending operation without automatic retransmission',{timeout:12000},async t=>{
+test('client cancellation before tool dispatch permits the next user request',{timeout:12000},async t=>{
   const {bridge,trace,root}=await setup(t);
   const first=bridge();
   const signal=new AbortController();
@@ -70,8 +70,23 @@ test('disconnect after submission leaves one pending operation without automatic
   const response=await request(first,messages,{stream:true,signal:signal.signal});
   signal.abort();
   assert.match(await response.text(),/"code":"cancelled"/);
+  const fresh=await (await request(first,[assistantText])).json();
+  assert.equal(fresh.choices[0].message.tool_calls,undefined);
+  assert.equal(trace.filter(x=>x.event==='prompt_submitted').length,2);
+  const cancelled=JSON.parse(await readFile(join(root,readdirSync(root)[0],'cancelled.json'),'utf8'));
+  assert.equal(cancelled.phase,'cancelled_before_tools');
+  const again=await (await request(bridge(),[assistantText,fresh.choices[0].message,{role:'user',content:'Next user turn'}])).json();
+  assert.equal(again.choices[0].message.tool_calls,undefined);
+});
+
+test('an unexplained disconnect remains pending until the outcome is checked',{timeout:12000},async t=>{
+  const {bridge,root}=await setup(t);
+  const first=bridge();
+  const messages=[{role:'user',content:'Wait until cancelled.'}];
+  const response=await request(first,messages,{stream:true});
+  first.close();
+  await response.body.cancel();
   await assert.rejects(request(bridge(),messages),{code:'native_turn_outcome_unknown'});
-  assert.equal(trace.filter(x=>x.event==='prompt_submitted').length,1);
   assert.equal(await pendingPhase(root),'submitting');
 });
 

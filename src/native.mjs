@@ -250,7 +250,7 @@ class NativeSession {
     if(!this.view&&signal?.aborted){this.close();throw new BridgeError(499,'cancelled','Cancelled by the client.');}
     this.spec=spec;
     clearTimeout(this.expire);
-    this.view=packResponse(spec,()=>this.close());
+    this.view=packResponse(spec,()=>this.fail(new BridgeError(499,'cancelled','Cancelled by the client.')));
     const view=this.view;
     this.signal=signal;
     this.abort=()=>this.fail(new BridgeError(499,'cancelled','Cancelled by the client.'));
@@ -369,9 +369,16 @@ class NativeSession {
     this.signal=null;
   }
   fail(error){
+    if(this.closed)return;
     if(error.code==='upstream_quota') this.manager.quotaEnded.add(this.key);
     this.view?.error(error);
+    const safeCancellation=error.code==='cancelled'&&this.store&&this.operation?.phase==='submitting'
+      &&!this.pending.size&&!this.operation.receipts.length&&!this.operation.tools?.length;
     this.close();
+    if(safeCancellation){
+      const cleanup=this.store.cancel(this.operation).catch(()=>{}).finally(()=>this.manager.cleanups.delete(this.key));
+      this.manager.cleanups.set(this.key,cleanup);
+    }
   }
   async shutdown(){
     if(this.child&&this.child.exitCode===null&&this.child.signalCode===null) {
@@ -419,7 +426,7 @@ function completedToolRound(spec) {
 export function createNativeBridge(site,{cli=sourceCli,stateRoot,trace=()=>{}}={}) {
   const consumed=new Map();
   const root=stateRoot??(cli===sourceCli?join(process.env.XDG_STATE_HOME||join(homedir(),'.local','state'),'magpie','workbuddy-native',site):null);
-  const manager={site,cli,trace,store:root?createSessionStore(root):null,sessions:new Map(),calls:new Map(),quotaEnded:new Set(),rememberConsumed(id,key,scope){
+  const manager={site,cli,trace,store:root?createSessionStore(root):null,sessions:new Map(),calls:new Map(),cleanups:new Map(),quotaEnded:new Set(),rememberConsumed(id,key,scope){
     consumed.set(id,{key,scope});
     if(consumed.size>maxConsumedCalls) consumed.delete(consumed.keys().next().value);
   }};
@@ -437,6 +444,7 @@ export function createNativeBridge(site,{cli=sourceCli,stateRoot,trace=()=>{}}={
     const runtimeKey=hash(identity,spec.model,spec.effort,spec.system,spec.maxTokens,spec.thinking,spec.tools);
     const key=durable?hash(site,auth.uid,auth.domain,auth.enterpriseId,scope)
       :hash(identity,scope,spec.model,spec.effort,spec.system,spec.maxTokens,spec.thinking);
+    await manager.cleanups.get(key);
     let recoveredResults;
     if(spec.results.length) {
       const session=manager.calls.get(spec.results[0].id);

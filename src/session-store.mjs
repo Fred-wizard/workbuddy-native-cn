@@ -28,12 +28,20 @@ export function createSessionStore(root) {
       // Read pending first so an operation being committed cannot appear complete
       // until the completion record is present.
       const inFlight = await read(pending);
-      const checkpoint = inFlight ? null : await read(complete);
+      const cancelled = await read(join(dir,'cancelled.json'));
+      const saved = inFlight ? null : await read(complete);
+      const checkpoint = saved?.sessionId===cancelled?.sessionId ? null : saved;
       return {
         dir, inFlight, checkpoint,
         reserve: operation => writeFile(pending, JSON.stringify(operation), {flag:'wx', mode:0o600}),
         record: operation => replace(pending, operation),
         release: () => unlink(pending),
+        async cancel(operation) {
+          const current=await read(pending);
+          if(current?.id!==operation.id||current.phase!=='submitting'||current.tools?.length||current.receipts?.length) return;
+          await replace(join(dir,'cancelled.json'),{...current,phase:'cancelled_before_tools'});
+          await unlink(pending);
+        },
         async finish(state) {
           await replace(complete, state);
           await unlink(pending);
