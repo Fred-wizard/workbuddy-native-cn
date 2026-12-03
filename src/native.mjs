@@ -262,7 +262,7 @@ class NativeSession {
         &&!this.operation.receipts.length&&!this.operation.tools?.length;
       this.close();
       if(reserved){
-        try {await this.store.release();this.operation=null;}
+        try {await this.store.release(this.operation);this.operation=null;}
         catch {throw outcomeUnknown();}
       }
       throw new BridgeError(499,'cancelled','Cancelled by the client.');
@@ -328,7 +328,7 @@ class NativeSession {
       if(event.delta?.type==='signature_delta')this.view.signature(event.delta.signature);
     }
     if(item.type!=='result'||this.completing)return;
-    if(item.is_error||item.subtype!=='success')return this.fail(nativeError(item,this.stderr));
+    if(item.is_error||item.subtype!=='success')return this.fail(nativeError(item,this.stderr),true);
     if(this.pending.size)return this.fail(new BridgeError(502,'native_tool_state','WorkBuddy ended while a relay tool was pending.'));
     if(!this.view.text&&typeof item.result==='string')this.view.delta('text',item.result);
     this.readTurnUsage(item._meta?.['codebuddy.ai/turnUsage']);
@@ -388,15 +388,18 @@ class NativeSession {
     this.view=null;
     this.signal=null;
   }
-  fail(error){
+  fail(error,confirmedTerminal=false){
     if(this.closed)return;
     if(error.code==='upstream_quota') this.manager.quotaEnded.add(this.key);
     this.view?.error(error);
-    const safeCancellation=error.code==='cancelled'&&this.store&&this.operation?.phase==='submitting'
+    const beforeTools=this.store&&this.operation?.phase==='submitting'
       &&!this.pending.size&&!this.operation.receipts.length&&!this.operation.tools?.length;
+    const safeCancellation=error.code==='cancelled'&&beforeTools;
+    const safeFailure=confirmedTerminal&&beforeTools;
     this.close();
-    if(safeCancellation){
-      const cleanup=this.store.cancel(this.operation).catch(()=>{}).finally(()=>this.manager.cleanups.delete(this.key));
+    if(safeCancellation||safeFailure){
+      const task=safeCancellation?this.store.cancel(this.operation):this.store.fail(this.operation,error.code);
+      const cleanup=task.catch(()=>{}).finally(()=>this.manager.cleanups.delete(this.key));
       this.manager.cleanups.set(this.key,cleanup);
     }
   }

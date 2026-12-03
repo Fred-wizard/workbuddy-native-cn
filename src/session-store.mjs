@@ -2,6 +2,21 @@ import {randomUUID} from 'node:crypto';
 import {mkdir, readFile, rename, unlink, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 
+const pendingTasks=new Map();
+function serialize(path,action) {
+  const prior=pendingTasks.get(path)??Promise.resolve();
+  const current=prior.catch(()=>{}).then(action);
+  pendingTasks.set(path,current);
+  return current.finally(()=>{if(pendingTasks.get(path)===current)pendingTasks.delete(path);});
+}
+
+const sameOperation=(current,operation)=>typeof operation?.id==='string'&&!!operation.id
+  &&typeof operation.sessionId==='string'&&!!operation.sessionId
+  &&current?.id===operation.id&&current.sessionId===operation.sessionId;
+const beforeTools=operation=>operation?.phase==='submitting'
+  &&Array.isArray(operation.receipts)&&operation.receipts.length===0
+  &&(operation.tools===undefined||Array.isArray(operation.tools)&&operation.tools.length===0);
+
 export function createSessionStore(root) {
   async function read(path) {
     try {
@@ -22,31 +37,53 @@ export function createSessionStore(root) {
   return {
     async open(key) {
       const dir = join(root,key);
-      await mkdir(dir, {recursive: true, mode: 0o700});
       const complete = join(dir,'complete.json');
       const pending = join(dir,'pending.json');
-      // Read pending first so an operation being committed cannot appear complete
-      // until the completion record is present.
-      const inFlight = await read(pending);
-      const cancelled = await read(join(dir,'cancelled.json'));
-      const saved = inFlight ? null : await read(complete);
-      const checkpoint = saved?.sessionId===cancelled?.sessionId ? null : saved;
-      return {
-        dir, inFlight, checkpoint,
-        reserve: operation => writeFile(pending, JSON.stringify(operation), {flag:'wx', mode:0o600}),
-        record: operation => replace(pending, operation),
-        release: () => unlink(pending),
-        async cancel(operation) {
-          const current=await read(pending);
-          if(current?.id!==operation.id||current.phase!=='submitting'||current.tools?.length||current.receipts?.length) return;
-          await replace(join(dir,'cancelled.json'),{...current,phase:'cancelled_before_tools'});
-          await unlink(pending);
-        },
-        async finish(state) {
-          await replace(complete, state);
-          await unlink(pending);
-        },
-      };
+      const failedPath=join(dir,'failed.json');
+      return serialize(pending,async()=>{
+        await mkdir(dir, {recursive: true, mode: 0o700});
+        let inFlight = await read(pending);
+        const cancelled = await read(join(dir,'cancelled.json'));
+        const failed = await read(failedPath);
+        const saved = await read(complete).catch(error=>{if(!inFlight)throw error;return null;});
+        const committed=inFlight?.phase==='cli_finished'&&saved?.version===1
+          &&sameOperation(inFlight,{id:saved.operationId,sessionId:saved.sessionId});
+        const terminated=failed?.version===1&&failed.phase==='failed_before_tools'
+          &&beforeTools(inFlight)&&sameOperation(inFlight,failed);
+        if(committed||terminated){await unlink(pending);inFlight=null;}
+        const checkpoint=inFlight||saved?.sessionId===cancelled?.sessionId||saved?.sessionId===failed?.sessionId
+          ? null : saved;
+        return {
+          dir, inFlight, checkpoint,
+          reserve: operation => serialize(pending,()=>writeFile(pending, JSON.stringify(operation), {flag:'wx', mode:0o600})),
+          record: operation => serialize(pending,async()=>{
+            if(!sameOperation(await read(pending),operation))throw Error('WorkBuddy pending operation changed.');
+            await replace(pending,operation);
+          }),
+          release: operation => serialize(pending,async()=>{
+            if(operation&&!sameOperation(await read(pending),operation))return false;
+            await unlink(pending);return true;
+          }),
+          cancel: operation => serialize(pending,async()=>{
+            const current=await read(pending);
+            if(!sameOperation(current,operation)||!beforeTools(current))return false;
+            await replace(join(dir,'cancelled.json'),{...current,phase:'cancelled_before_tools'});
+            await unlink(pending);return true;
+          }),
+          fail: (operation,errorCode) => serialize(pending,async()=>{
+            const current=await read(pending);
+            if(!sameOperation(current,operation)||!beforeTools(current))return false;
+            await replace(failedPath,{...current,phase:'failed_before_tools',errorCode});
+            await unlink(pending);return true;
+          }),
+          finish: state => serialize(pending,async()=>{
+            const current=await read(pending);
+            if(!sameOperation(current,{id:state.operationId,sessionId:state.sessionId}))throw Error('WorkBuddy pending operation changed.');
+            await replace(complete, state);
+            await unlink(pending);
+          }),
+        };
+      });
     },
   };
 }
