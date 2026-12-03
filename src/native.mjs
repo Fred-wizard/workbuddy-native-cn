@@ -9,6 +9,7 @@ import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { packResponse, parseRequest, sanitizeUsage } from './wire.mjs';
 import { createSessionStore } from './session-store.mjs';
+import { initialPrompt } from './transcript.mjs';
 
 const require = createRequire(import.meta.url);
 const relay = fileURLToPath(new URL('./relay.mjs', import.meta.url));
@@ -112,6 +113,7 @@ class NativeSession {
     this.toolRound=false;
     this.sessionUsage=emptyUsage;
     this.finishedTurns=new Set();
+    this.historicalClaims=[];
   }
   async start(auth,recoveredResults,signal) {
     const { spec }=this;
@@ -212,10 +214,10 @@ class NativeSession {
     this.toolTimer=setTimeout(async ()=>{
       if(!this.view||!this.queued.length){this.toolTimer=null;return;}
       const calls=this.queued.splice(0);
+      this.operation.phase='awaiting_tools';
+      this.operation.tools=calls.map(call=>call.id);
       if(this.store) {
         try {
-          this.operation.phase='awaiting_tools';
-          this.operation.tools=calls.map(call=>call.id);
           await this.store.record(this.operation);
         } catch { this.fail(outcomeUnknown());return; }
         if(!this.view||this.closed){this.toolTimer=null;return;}
@@ -241,16 +243,20 @@ class NativeSession {
       if(!spec.results.length)this.close();
       throw new BridgeError(499,'cancelled','Cancelled by the client.');
     }
+    if(spec.results.length) {
+      this.operation.phase='tool_results_received';
+      this.operation.receipts.push(...spec.results.map(result=>result.id));
+    } else {
+      this.operation={version:1,id:randomUUID(),sessionId:this.nativeId,phase:'submitting',
+        receipts:[],historicalReceipts:(recoveredResults??[]).map(result=>result.id)};
+      this.historicalClaims=[];
+    }
     if(this.store) {
       this.preparing=true;
       try {
         if(spec.results.length) {
-          this.operation.phase='tool_results_received';
-          this.operation.receipts.push(...spec.results.map(result=>result.id));
           await this.store.record(this.operation);
         } else {
-          this.operation={version:1,id:randomUUID(),sessionId:this.nativeId,phase:'submitting',
-            receipts:(recoveredResults??[]).map(result=>result.id)};
           await this.store.reserve(this.operation);
           this.manager.trace({event:'turn_reserved'});
         }
@@ -295,14 +301,14 @@ class NativeSession {
     } else {
       this.toolRound=false;
       this.turnUsage={requestId:null,total:null,reported:emptyUsage};
-      const prompt=this.history ? spec.messages.slice(this.history.length)
-        : spec.messages.length===1 ? spec.messages : [{role:'user',content:
-          'Continue this conversation using the following client-supplied transcript. Earlier actions are historical.\n'+JSON.stringify(spec.messages)}];
+      const prompt=this.history?spec.messages.slice(this.history.length):initialPrompt(spec.messages);
       const parts=prompt.flatMap(x=>typeof x.content==='string'?[{type:'text',text:x.content}]:x.content);
       const packet=JSON.stringify({type:'user',session_id:'',message:{role:'user',content:parts},parent_tool_use_id:null});
       this.manager.trace({event:'prompt_submitted',resumed:!!this.resuming,addedMessages:prompt.length,
         historicalMessages:this.history?0:Math.max(0,spec.messages.length-1),bytes:Buffer.byteLength(packet)});
       if(this.closed)return view.response;
+      this.historicalClaims=(recoveredResults??[]).map(result=>({id:result.id,
+        previous:this.manager.rememberConsumed(result.id,this.key,this.scope)}));
       this.child.stdin.write(packet+'\n');
     }
     return view.response;
@@ -347,16 +353,16 @@ class NativeSession {
       this.completing=true;
       const checkpoint={version:1,sessionId:this.nativeId,operationId:this.operation.id,length:this.history.length,
         digest:hash(this.history),sessionUsage:this.sessionUsage,finishedTurns:[...this.finishedTurns],
-        receipts:[...(this.store.checkpoint?.receipts??[]),...this.operation.receipts].slice(-maxConsumedCalls)};
+        receipts:[...(this.store.checkpoint?.receipts??[]),...this.operation.historicalReceipts,...this.operation.receipts].slice(-maxConsumedCalls)};
       this.operation.phase='cli_finished';
       await this.store.record(this.operation);
       this.manager.trace({event:'before_checkpoint'});
       await this.store.finish(checkpoint);
       this.store.checkpoint=checkpoint;
-      this.operation=null;
       this.completing=false;
       if(this.closed)return;
     }
+    this.operation=null;
     this.finishView('stop');
     this.turnUsage=null;
   }
@@ -392,12 +398,15 @@ class NativeSession {
     if(this.closed)return;
     if(error.code==='upstream_quota') this.manager.quotaEnded.add(this.key);
     this.view?.error(error);
-    const beforeTools=this.store&&this.operation?.phase==='submitting'
+    const beforeTools=this.operation?.phase==='submitting'
       &&!this.pending.size&&!this.operation.receipts.length&&!this.operation.tools?.length;
     const safeCancellation=error.code==='cancelled'&&beforeTools;
     const safeFailure=confirmedTerminal&&beforeTools;
+    if(safeCancellation||safeFailure)for(const {id,previous} of this.historicalClaims){
+      this.manager.restoreConsumed(id,this.key,previous);
+    }
     this.close();
-    if(safeCancellation||safeFailure){
+    if(this.store&&(safeCancellation||safeFailure)){
       const task=safeCancellation?this.store.cancel(this.operation):this.store.fail(this.operation,error.code);
       const cleanup=task.catch(()=>{}).finally(()=>this.manager.cleanups.delete(this.key));
       this.manager.cleanups.set(this.key,cleanup);
@@ -454,8 +463,14 @@ export function createNativeBridge(site,{cli=sourceCli,stateRoot,trace=()=>{}}={
   const consumed=new Map();
   const root=stateRoot??(cli===sourceCli?join(process.env.XDG_STATE_HOME||join(homedir(),'.local','state'),'magpie','workbuddy-native',site):null);
   const manager={site,cli,trace,closed:false,store:root?createSessionStore(root):null,sessions:new Map(),calls:new Map(),cleanups:new Map(),quotaEnded:new Set(),rememberConsumed(id,key,scope){
+    const previous=consumed.get(id);
     consumed.set(id,{key,scope});
     if(consumed.size>maxConsumedCalls) consumed.delete(consumed.keys().next().value);
+    return previous;
+  },restoreConsumed(id,key,previous){
+    if(consumed.get(id)?.key!==key)return;
+    if(previous)this.rememberConsumed(id,previous.key,previous.scope);
+    else consumed.delete(id);
   }};
   async function nativeFetch(input,init,auth){
     const request=input instanceof Request?input:null;
@@ -521,11 +536,7 @@ export function createNativeBridge(site,{cli=sourceCli,stateRoot,trace=()=>{}}={
       await session.start(auth,recoveredResults,signal);
       session.starting=false;
     }
-    const response=await session.begin(spec,signal,recoveredResults);
-    if(recoveredResults&&!signal?.aborted) {
-      for(const result of recoveredResults) manager.rememberConsumed(result.id,key,scope);
-    }
-    return response;
+    return session.begin(spec,signal,recoveredResults);
   }
   nativeFetch.close=()=>{manager.closed=true;for(const session of manager.sessions.values())session.close();};
   return nativeFetch;
