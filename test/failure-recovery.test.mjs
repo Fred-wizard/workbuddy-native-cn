@@ -28,7 +28,11 @@ const ask=(bridge,messages)=>bridge('https://example.invalid/v1/chat/completions
   headers:{'x-magpie-workbuddy-session':'terminal-recovery'},
   body:JSON.stringify({model:'hy4flash-free',messages,tools}),
 },auth);
-const answer=async(bridge,messages)=>(await (await ask(bridge,messages)).json()).choices[0].message;
+const answer=async(bridge,messages)=>{
+  const body=await (await ask(bridge,messages)).json();
+  assert.equal(body.error,undefined,JSON.stringify(body.error));
+  return body.choices[0].message;
+};
 
 test('an explicit terminal failure before any tool permits the next request and invalidates its old checkpoint',{timeout:12000},async t=>{
   const {make,dir}=await setup(t);

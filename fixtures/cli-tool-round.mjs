@@ -56,6 +56,22 @@ for await (const line of read) {
     continue;
   }
   if (transcript?.includes('Earlier actions are historical.')) {
+    const behavior=process.env.CODEBUDDY_AUTH_TOKEN;
+    if(behavior==='fixture-import-failure') {
+      output({type:'result',subtype:'error_during_execution',is_error:true,errors:['429 rate limit']});
+      continue;
+    }
+    if(behavior==='fixture-import-exit') {
+      process.stderr.write('429 rate limit');
+      process.exit(1);
+    }
+    if(behavior==='fixture-import-wait')await new Promise(()=>{});
+    if(behavior==='fixture-import-new-tool') {
+      await fetch(endpoint,{method:'POST',headers:{authorization,'content-type':'application/json'},
+        body:JSON.stringify({method:'tools/call',params:{name:'read_marker',arguments:{}}})});
+      output({type:'result',subtype:'error_during_execution',is_error:true,errors:['429 rate limit']});
+      continue;
+    }
     output({type: 'result', subtype: 'success', result: JSON.stringify({turn, nativeId, transcript, tools: await toolNames()})});
     continue;
   }
