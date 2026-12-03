@@ -125,6 +125,11 @@ class NativeSession {
       if(this.durable) {
         this.store=await this.manager.store.open(this.key);
         active();
+        if(this.store.inFlight&&recoveredResults&&await this.store.recoverTools(
+          this.store.inFlight,recoveredResults.map(result=>result.id))) {
+          this.store=await this.manager.store.open(this.key);
+          active();
+        }
         const {checkpoint,inFlight}=this.store;
         if(inFlight) throw outcomeUnknown();
         if(recoveredResults?.some(result=>checkpoint?.receipts?.includes(result.id))) {

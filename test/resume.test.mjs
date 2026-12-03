@@ -90,16 +90,23 @@ test('an unexplained disconnect remains pending until the outcome is checked',{t
   assert.equal(await pendingPhase(root),'submitting');
 });
 
-test('a possible external tool execution is held when its previous return was unconfirmed',{timeout:12000},async t=>{
+test('a persisted tool wait accepts the callers exact completed results after restart',{timeout:12000},async t=>{
   const {bridge,trace,root}=await setup(t);
   const first=bridge();
   const messages=[{role:'user',content:'Call read_marker.'}];
   const reply=(await (await request(first,messages)).json()).choices[0].message;
   messages.push(reply,{role:'tool',tool_call_id:reply.tool_calls[0].id,content:'Executed once'});
   first.close();
-  await assert.rejects(request(bridge(),messages),{code:'native_turn_outcome_unknown'});
+  await assert.rejects(request(bridge(),[assistantText]),{code:'native_turn_outcome_unknown'});
+  const wrong=[...messages.slice(0,-1),{...messages.at(-1),tool_call_id:'different-call'}];
+  await assert.rejects(request(bridge(),wrong),{code:'tool_result_mismatch'});
   assert.equal(trace.filter(x=>x.event==='prompt_submitted').length,1);
   assert.equal(await pendingPhase(root),'awaiting_tools');
+  const recovered=await (await request(bridge(),messages)).json();
+  assert.equal(recovered.error,undefined);
+  assert.equal(recovered.choices[0].message.tool_calls,undefined);
+  assert.match(recovered.choices[0].message.content,/Executed once/);
+  assert.equal(trace.filter(x=>x.event==='prompt_submitted').length,2);
 });
 
 test('a result followed by a checkpoint write failure is not automatically sent again',{timeout:12000},async t=>{

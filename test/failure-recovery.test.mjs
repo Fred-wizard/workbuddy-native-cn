@@ -14,6 +14,23 @@ const auth={type:'oauth',uid:'failure-account',domain:'www.workbuddy.ai',access:
 const tools=[{type:'function',function:{name:'read_marker',description:'Fixture marker',parameters:{type:'object',properties:{}}}}];
 const initial={role:'user',content:'Complete without tools.'};
 
+test('completed tool recovery rejects missing, foreign and stale receipts and settles a recorded recovery after restart',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'wb-tools-recovered-'));
+  t.after(()=>rm(root,{recursive:true,force:true,maxRetries:5}));
+  const store=await createSessionStore(root).open('chat');
+  const operation={version:1,id:randomUUID(),sessionId:randomUUID(),phase:'awaiting_tools',tools:['call_original'],receipts:[]};
+  await store.reserve(operation);
+  assert.equal(await store.recoverTools(operation,[]),false);
+  assert.equal(await store.recoverTools(operation,['call_foreign']),false);
+  assert.equal(await store.recoverTools({...operation,id:randomUUID()},['call_original']),false);
+  assert.equal(await store.recoverTools(operation,['call_original']),true);
+  // Reproduce a crash between the confirmed marker and removal of its pending record.
+  await writeFile(join(root,'chat','pending.json'),JSON.stringify(operation));
+  assert.equal((await createSessionStore(root).open('chat')).inFlight,null);
+  await writeFile(join(root,'chat','pending.json'),JSON.stringify({...operation,id:randomUUID()}));
+  assert.ok((await createSessionStore(root).open('chat')).inFlight);
+});
+
 async function setup(t,onTrace=()=>{}) {
   const root=await mkdtemp(join(tmpdir(),'wb-terminal-'));
   const bridges=[];

@@ -50,7 +50,10 @@ export function createSessionStore(root) {
           &&sameOperation(inFlight,{id:saved.operationId,sessionId:saved.sessionId});
         const terminated=failed?.version===1&&failed.phase==='failed_before_tools'
           &&beforeTools(inFlight)&&sameOperation(inFlight,failed);
-        if(committed||terminated){await unlink(pending);inFlight=null;}
+        const recovered=failed?.version===1&&failed.phase==='recovered_completed_tools'
+          &&inFlight?.phase==='awaiting_tools'&&sameOperation(inFlight,failed)
+          &&Array.isArray(inFlight.tools)&&JSON.stringify(inFlight.tools)===JSON.stringify(failed.tools);
+        if(committed||terminated||recovered){await unlink(pending);inFlight=null;}
         const checkpoint=inFlight||saved?.sessionId===cancelled?.sessionId||saved?.sessionId===failed?.sessionId
           ? null : saved;
         return {
@@ -74,6 +77,16 @@ export function createSessionStore(root) {
             const current=await read(pending);
             if(!sameOperation(current,operation)||!beforeTools(current))return false;
             await replace(failedPath,{...current,phase:'failed_before_tools',errorCode});
+            await unlink(pending);return true;
+          }),
+          recoverTools: (operation,ids) => serialize(pending,async()=>{
+            const current=await read(pending);
+            const unique=new Set(ids);
+            if(!sameOperation(current,operation)||current.phase!=='awaiting_tools'
+              ||!Array.isArray(current.tools)||!ids.length||current.tools.length!==ids.length||unique.size!==ids.length
+              ||new Set(current.tools).size!==ids.length
+              ||!current.tools.every(id=>unique.has(id)))return false;
+            await replace(failedPath,{...current,phase:'recovered_completed_tools',errorCode:'caller_confirmed_results'});
             await unlink(pending);return true;
           }),
           finish: state => serialize(pending,async()=>{
