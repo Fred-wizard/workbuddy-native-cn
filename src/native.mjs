@@ -443,7 +443,7 @@ class NativeSession {
   fail(error,confirmedTerminal=false){
     if(this.closed)return;
     if(confirmedTerminal&&this.operation)this.operation.nativeEvidence={kind:'cli_result_error',code:error.code,status:error.status,observedAt:new Date().toISOString(),receiptAcknowledgement:null};
-    if(error.code==='upstream_quota') this.manager.quotaEnded.add(this.key);
+    if(confirmedTerminal&&error.code==='upstream_quota') this.manager.quotaEnded.add(this.key);
     this.view?.error(error);
     const beforeTools=this.operation?.phase==='submitting'
       &&!this.pending.size&&!this.operation.receipts.length&&!this.operation.tools?.length;

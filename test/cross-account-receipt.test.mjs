@@ -12,6 +12,24 @@ const tools = [
     function: { name: 'read_marker', parameters: { type: 'object', properties: {} } }
   }
 ];
+
+for (const terminal of [false, true])
+  test(`nonpersistent quota requires an official terminal frame terminal=${terminal}`, {timeout:12000}, async t => {
+    const root=await mkdtemp(join(tmpdir(),'wb-no-uid-quota-')),effects=join(root,'executor.jsonl');
+    const bridge=createNativeBridge('workbuddy-ai',{cli:()=>fixture});
+    t.after(async()=>{await bridge.close();await rm(root,{recursive:true,force:true,maxRetries:5});});
+    const auth={type:'oauth',domain:'www.workbuddy.ai',access:terminal?'fixture':'fixture-quota-eof'};
+    const messages=[{role:'user',content:'Call read_marker.'}];
+    const ask=credential=>bridge('http://example.invalid/v1/chat/completions',{headers:{'x-magpie-workbuddy-session':'nonpersistent-quota'},body:JSON.stringify({model:'hy4flash-free',messages,tools})},credential);
+    const call=(await (await ask(auth)).json()).choices[0].message;
+    await appendFile(effects,JSON.stringify({id:call.tool_calls[0].id,effect:'QUOTA_AFTER_TOOL'})+'\n');
+    messages.push(call,{role:'tool',tool_call_id:call.tool_calls[0].id,content:'QUOTA_AFTER_TOOL'});
+    assert.equal((await (await ask(auth)).json()).error.code,'upstream_quota');
+    const before=bridge.stats().cliInputWrites;
+    if(terminal){const response=await (await ask({...auth,access:'backup'})).json();assert.equal(response.error,undefined);assert.match(response.choices[0].message.content,/QUOTA_AFTER_TOOL/);}
+    else {await assert.rejects(ask({...auth,access:'backup'}),{code:'tool_result_mismatch'});assert.equal(bridge.stats().cliInputWrites,before);}
+    assert.equal((await readFile(effects,'utf8')).trim().split('\n').length,1);
+  });
 test(
   'an explicit quota handoff cannot change an original tool result payload',
   { timeout: 12000 },
