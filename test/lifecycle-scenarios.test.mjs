@@ -108,6 +108,7 @@ for (const [site, domain, region] of [
       interrupted = resumed;
       const lost = await (await ask(resumed, compressed)).json();
       assert.equal(lost.error.code, 'cancelled');
+      assert.ok((await resumed.close()).every(value=>value!==false));
       const final = make(() => {});
       const proof = await final.inspect(identity);
       assert.equal(proof.phase, 'cli_finished');

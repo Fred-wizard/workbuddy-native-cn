@@ -92,3 +92,13 @@ The suite also checks actual stdin image blocks, significant textual base64, bot
 Metadata counters distinguish client requests, local CLI input writes, exposed tool calls, durably recorded or reused results, local forwards, observed terminal frames and history imports. CLI-internal upstream HTTP requests and actual caller tool executions remain null unless independently measured. Usage and cache fields retain their provider-specific meaning.
 
 Offline fixtures do not establish real upstream support or native acknowledgements. Installed artifact hashes, the existing zero-rate catalog and small isolated real probes are separate release gates. The main installer must preserve or drain active generations before switching provider preference.
+
+## Explicit quota handoff
+
+A tool offered by this bridge publishes an ownership summary in the provider-authority, tenant and client-chat transfer namespace before its ID is exposed. The summary contains source-state and operation fingerprints, batch IDs, input digest and result digest. It contains no result payload, credentials or account UID.
+
+Only an observed CLI quota terminal with a complete intact recorded result batch can publish handoff authorization. This publication finishes before the quota error is returned to the caller. The plugin never selects a backup credential. When the caller explicitly chooses one, the new generation checks the complete batch and both input and result digests. Equal results can become historical context in the new round. Changed results or arguments conflict, including after a bridge reload. An unconfirmed live owner does not authorize a handoff.
+
+Transfer records do not allow reading another credential's payload. Other tenants, provider authorities and chats have different transfer namespaces. Ordinary caller-provided historical imports with no known source claim remain caller assertions, not a native acknowledgement. Legacy records that predate the ownership summaries cannot acquire a fabricated handoff proof.
+
+A missing private result blob is reported by inspection. An equal retransmission can reconstruct it from its established digest. A corrupt referenced payload remains a storage-recovery error and does not erase the fact of a previous local forward.

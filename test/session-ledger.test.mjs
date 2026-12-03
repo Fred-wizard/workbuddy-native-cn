@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, readdir, rm, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, mkdir, writeFile, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -114,3 +114,33 @@ test('a completed assistant archive is not a proved round terminal', async (t) =
   );
   assert.equal((await store.inspect('chat')).operation.id, op.id);
 });
+
+test(
+  'matching retransmission restores a missing payload but corruption is reported',
+  { timeout: 12000 },
+  async (t) => {
+    const { root, store } = await setup(t);
+    const h = await store.open('chat'),
+      op = operation();
+    await h.reserve(op);
+    await h.offer(op, [{ id: 'payload', name: 'read', args: {} }]);
+    op.phase = 'awaiting_tools';
+    op.tools = ['payload'];
+    await h.record(op);
+    const value = { id: 'payload', content: [{ type: 'text', text: 'saved' }], isError: false };
+    await h.acceptResults(op, [value]);
+    await h.forwarded(op, 'payload');
+    const original = await store.inspect('chat'),
+      receipt = original.receipts[0],
+      path = join(root, 'chat', 'results', receipt.resultDigest + '.json');
+    await unlink(path);
+    assert.equal((await store.inspect('chat')).receipts[0].payloadStatus, 'missing');
+    await h.acceptResults(op, [value]);
+    const repaired = await store.inspect('chat', { includeResults: true });
+    assert.deepEqual(repaired.receipts[0].result, value);
+    assert.equal(repaired.receipts[0].forwardedAt, receipt.forwardedAt);
+    await writeFile(path, '{"corrupted":true}');
+    await assert.rejects(h.acceptResults(op, [value]), { code: 'storage_recovery_required' });
+    assert.equal((await store.inspect('chat')).receipts[0].forwardedAt, receipt.forwardedAt);
+  }
+);

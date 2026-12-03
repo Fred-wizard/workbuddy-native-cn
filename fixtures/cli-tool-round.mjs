@@ -35,6 +35,7 @@ if(resumed) {
 for await (const line of read) {
   const input = JSON.parse(line);
   const turn = ++turns;
+  if(process.env.CODEBUDDY_AUTH_TOKEN==='fixture-rate-after-quota-log')process.stderr.write('14018 credits exhausted\n');
   const transcript = input.message.content[0]?.text;
   if(nativeId)output({type:'user',isReplay:true});
   if(transcript==='Fail before tools with 429.') {
@@ -90,6 +91,8 @@ for await (const line of read) {
       body: JSON.stringify({method: 'tools/call', params: {name: 'read_marker', arguments: {}}}),
     });
     const value = await result.json();
+    if(process.env.CODEBUDDY_AUTH_TOKEN==='fixture-quota-eof'){process.stderr.write('14018 credits exhausted\n');process.exit(1);}
+    if(process.env.CODEBUDDY_AUTH_TOKEN==='fixture-rate-after-quota-log'){output({type:'result',subtype:'error_during_execution',is_error:true,errors:['429 rate limit']});continue;}
     if(value.content?.[0]?.text==='QUOTA_AFTER_TOOL') {
       output({type:'result',subtype:'error_during_execution',is_error:true,errors:['14018 credits exhausted']});
       continue;

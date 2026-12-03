@@ -198,3 +198,14 @@ test(
     assert.equal(b.stats().cliInputWrites, before);
   }
 );
+
+test('the same running bridge can continue after conditional reconciliation of a failed tool round',{timeout:15000},async t=>{
+ const root=await mkdtemp(join(tmpdir(),'wb-same-host-recovery-'));const b=createNativeBridge('workbuddy-ai',{cli:()=>fixture,stateRoot:root});
+ t.after(async()=>{await b.close();await rm(root,{recursive:true,force:true,maxRetries:5});});
+ const identity={auth,sessionId:'same-host'},messages=[{role:'user',content:'Call read_marker.'}];
+ const ask=()=>b('http://example.invalid/v1/chat/completions',{headers:{'x-magpie-workbuddy-session':identity.sessionId},body:JSON.stringify({model:'hy4flash-free',messages,tools})},auth);
+ const call=(await (await ask()).json()).choices[0].message;messages.push(call,{role:'tool',tool_call_id:call.tool_calls[0].id,content:'QUOTA_AFTER_TOOL'});
+ assert.equal((await (await ask()).json()).error.code,'upstream_quota');const inspected=await b.inspect(identity);
+ await b.reconcile({...identity,operationId:inspected.operation.id,generation:inspected.operation.generation,action:'use-recorded-results'});
+ const recovered=await (await ask()).json();assert.equal(recovered.error,undefined,JSON.stringify(recovered.error));assert.match(recovered.choices[0].message.content,/QUOTA_AFTER_TOOL/);assert.equal(recovered.choices[0].message.tool_calls,undefined);
+});

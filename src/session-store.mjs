@@ -1,7 +1,8 @@
 import { randomUUID, createHash } from 'node:crypto';
-import { mkdir, readFile, readdir, rename, unlink, writeFile, open } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, unlink, writeFile, open, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { withWriter, writerInfo, alive, StateError } from './state-lock.mjs';
+import { createTransfers } from './transfers.mjs';
 
 export const digest = (value) =>
   createHash('sha256')
@@ -142,8 +143,18 @@ async function listReceipts(dir, includeResults = false) {
   for (const name of names.filter((n) => /^[a-f0-9]{64}\.json$/.test(n))) {
     const receipt = await read(join(dir, 'receipts', name));
     if (!receipt) continue;
+    if (receipt.resultDigest) {
+      try {
+        await stat(blobPath(dir, 'results', receipt.resultDigest));
+        receipt.payloadStatus = 'present_unverified';
+      } catch (e) {
+        if (e.code !== 'ENOENT') throw e;
+        receipt.payloadStatus = 'missing';
+      }
+    }
     if (includeResults && receipt.resultDigest) {
       receipt.result = await read(blobPath(dir, 'results', receipt.resultDigest));
+      if (receipt.result) receipt.payloadStatus = 'verified';
       if (receipt.result && digest(receipt.result) !== receipt.resultDigest)
         throw new StateError(
           'storage_recovery_required',
@@ -203,6 +214,7 @@ async function nativeEvidence(dir, operation) {
 }
 
 export function createSessionStore(root, { fault = async () => {} } = {}) {
+  const transfers = createTransfers(root, { read, replace, digest });
   const inspect = async (key, { includeResults = false } = {}) => {
     const dir = location(root, key),
       pending = await read(join(dir, 'pending.json'));
@@ -291,6 +303,7 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
   };
   return {
     inspect,
+    verifyHandoff: (scope, key, results, calls) => transfers.verify(scope, key, results, calls),
     async checkResults(key, results, calls = []) {
       const dir = location(root, key);
       for (const value of results) {
@@ -478,7 +491,7 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
         );
       });
     },
-    async open(key) {
+    async open(key, { handoffScope } = {}) {
       const dir = location(root, key),
         token = randomUUID(),
         pending = join(dir, 'pending.json'),
@@ -521,9 +534,10 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
           saved?.sessionId === failed?.sessionId
             ? null
             : saved;
-        let retired=false;
+        let retired = false;
         async function owned(operation, { cleanup = false } = {}) {
-          if(retired&&!cleanup)throw new StateError('stale_generation','This storage handle was retired.');
+          if (retired && !cleanup)
+            throw new StateError('stale_generation', 'This storage handle was retired.');
           const current = await read(pending);
           if (!same(current, operation))
             throw new StateError('stale_generation', 'The round no longer owns the chat state.');
@@ -603,7 +617,8 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
               return true;
             }),
           retire: (operation, reason = 'bridge_closed') => {
-            retired=true;return withWriter(dir, async () => {
+            retired = true;
+            return withWriter(dir, async () => {
               const current = await read(pending);
               if (!same(current, operation) || current.owner?.token !== token) return false;
               await replace(pending, {
@@ -709,11 +724,38 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
                   nativeAcknowledgedAt: null
                 });
               }
+              await transfers.claim(handoffScope, key, operation, calls);
             }),
           acceptResults: (operation, results) =>
             withWriter(dir, async () => {
               await owned(operation);
-              return accept(dir, operation, results);
+              const accepted = await accept(dir, operation, results);
+              await transfers.record(handoffScope, key, operation, results);
+              return accepted;
+            }),
+          quotaHandoff: (operation) =>
+            withWriter(dir, async () => {
+              const current = await owned(operation);
+              const receipts = await listReceipts(dir, false);
+              if (
+                (current.tools ?? []).some((id) => !receipts.find((r) => r.id === id)?.resultDigest)
+              )
+                return false;
+              const ids = new Set([
+                ...(operation.receipts ?? []),
+                ...(operation.historicalReceipts ?? [])
+              ]);
+              const known = receipts.filter((r) => ids.has(r.id) && r.resultDigest);
+              for (const receipt of known) {
+                const value = await read(blobPath(dir, 'results', receipt.resultDigest));
+                if (!value || digest(value) !== receipt.resultDigest)
+                  throw new StateError(
+                    'recovery_evidence_missing',
+                    'A handoff needs an intact recorded result payload.'
+                  );
+              }
+              await transfers.authorizeQuota(handoffScope, key, operation, known);
+              return true;
             }),
           forwarded: (operation, id, contextDigest) =>
             withWriter(dir, async () => {
@@ -792,6 +834,14 @@ async function accept(dir, operation, results, { legacy = false } = {}) {
   await mkdir(join(dir, 'results'), { recursive: true, mode: 0o700 });
   await mkdir(join(dir, 'receipts'), { recursive: true, mode: 0o700 });
   for (const plan of plans) {
+    if (plan.receipt.resultDigest) {
+      const prior = await read(blobPath(dir, 'results', plan.hash));
+      if (prior && digest(prior) !== plan.hash)
+        throw new StateError(
+          'storage_recovery_required',
+          'The recorded result payload is corrupt. Preserve it for inspection.'
+        );
+    }
     await putBlob(dir, 'results', plan.result);
     await replace(plan.path, {
       ...plan.receipt,
