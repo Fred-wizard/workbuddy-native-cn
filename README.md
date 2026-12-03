@@ -57,3 +57,5 @@ DSH 通过 [会话请求头插件](integrations/dsh-magpie-session.mjs) 向本�
 该钩子使用 `llm-pi-ai/request-headers`，不改动模型选择、工具权限或默认供应商。只适用于支持该钩子的 DSH 版本。
 
 导入已完成的历史工具结果时，历史上下文回执与本轮实际工具回传分别记录。官方明确失败且本轮没有新工具动作时，不会把历史回执锁成活动工具。导入历史中的图片保留为独立原生图片块，文字记录附件对应的消息位置，避免把 base64 当作正文消耗上下文。
+
+会话状态、独立回执、恢复接口及迁移边界见 [会话生命周期](docs/session-lifecycle.md)。`npm run recovery -- --help` 查看只读核对和条件恢复命令，`npm run verify:scenarios -- --output <私有目录>` 运行可重放组合故障验收。

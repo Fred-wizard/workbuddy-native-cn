@@ -149,6 +149,7 @@ export function packResponse(req, onCancel) {
   }
   return {
     response,
+    snapshot(reason){return {model:req.model,reason,blocks:structuredClone(all),usage:usage??null};},
     get text(){return text;},
     delta(lane,part){
       if(typeof part!=='string'||!part)return;

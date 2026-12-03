@@ -23,7 +23,8 @@ test('completed tool recovery rejects missing, foreign and stale receipts and se
   assert.equal(await store.recoverTools(operation,[]),false);
   assert.equal(await store.recoverTools(operation,['call_foreign']),false);
   assert.equal(await store.recoverTools({...operation,id:randomUUID()},['call_original']),false);
-  assert.equal(await store.recoverTools(operation,['call_original']),true);
+  assert.equal(await store.recoverTools(operation,['call_original']),false);
+  assert.equal(await store.recoverTools(operation,[{id:'call_original',content:[{type:'text',text:'Verified result'}],isError:false}]),true);
   // Reproduce a crash between the confirmed marker and removal of its pending record.
   await writeFile(join(root,'chat','pending.json'),JSON.stringify(operation));
   assert.equal((await createSessionStore(root).open('chat')).inFlight,null);

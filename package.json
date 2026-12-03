@@ -16,7 +16,9 @@
   },
   "scripts": {
     "test": "node --test",
-    "upstream": "node scripts/check-upstream.mjs"
+    "upstream": "node scripts/check-upstream.mjs",
+    "recovery": "node scripts/session-recovery.mjs",
+    "verify:scenarios": "node scripts/verify-scenarios.mjs"
   },
   "dependencies": {
     "@magpie-community/opencode-workbuddy-auth": "0.2.51",

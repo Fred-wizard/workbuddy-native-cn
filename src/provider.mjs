@@ -28,16 +28,14 @@ export function provider(site){
               throw new BridgeError(400,'unsupported_endpoint','Use Chat Completions or Messages for native generation.');
             }
             const raw=init?.body??await req?.clone().text();
-            const request=parseRequest(url,raw);
+            const recoveryControl=new Headers(init?.headers??req?.headers).get('x-workbuddy-recovery');
+            if(!recoveryControl)parseRequest(url,raw);
             const auth=await getAuth();
-            if(site==='workbuddy-ai'){
+            const authorizeNativeModel=async modelId=>{if(site==='workbuddy-ai'){
               const list=await base.provider.models({id:site,models:{}},{auth});
-              const model=list?.[request.model];
-              if(model?.free!==true||model.rate!==0){
-                throw new BridgeError(403,'free_model_required','The international native provider requires a current zero-rate model.');
-              }
-            }
-            return await bridge(input,{...init,body:raw},auth);
+              const model=list?.[modelId];if(model?.free!==true||model.rate!==0)throw new BridgeError(403,'free_model_required','The international native provider requires a current zero-rate model.');
+            }};
+            return await bridge(input,{...init,body:raw,authorizeNativeModel},auth);
           }catch(error){
             const safe=error instanceof BridgeError?error:new BridgeError(502,'native_adapter_failed','WorkBuddy request could not be prepared.');
             return Response.json({type:'error',error:{type:safe.status===429?'rate_limit_error':'api_error',code:safe.code,message:safe.message}},{status:safe.status});
