@@ -28,7 +28,7 @@ CLI 会话存档包含任务内容，请按账号和区服保留和清理。索�
 
 ## 渠道拒绝与模型兼容性
 
-0.1.12 将官方 CLI 明确返回的上游 `11128` 请求拒绝保留为 HTTP 400，并返回 `upstream_code: 11128` 和 `retryable: false`。只有明确包含 `Illegal API invocation from an unapproved channel` 的错误使用 `upstream_channel_rejected`；其他原因使用 `upstream_request_rejected` 并保留简短的实际原因，原因缺失时明确说明未知。流式错误也保留这些字段；原样重试同一请求不能解决明确拒绝。其他终态错误不会被陈旧 stderr 中的拒绝消息覆盖。
+0.1.13 将官方 CLI 明确返回的上游 `11128` 请求拒绝保留为 HTTP 400，并返回 `upstream_code: 11128` 和 `retryable: false`。只有明确包含 `Illegal API invocation from an unapproved channel` 的错误使用 `upstream_channel_rejected`；其他原因使用 `upstream_request_rejected` 并保留简短的实际原因，原因缺失时明确说明未知。流式错误保留数字 `status`、`status_code`，并以实际状态（例如 `HTTP 400:`）开头，兼容仅保留消息的消费者。原样重试同一请求不能解决明确拒绝。其他终态错误不会被陈旧 stderr 中的拒绝消息覆盖。
 
 `11128` 表示供应商拒绝当前请求的调用渠道或形式，不能据此判断账号被封禁。官方 CLI 入口也不保证全部模型与任意客户端提示词均兼容。对官方 CLI 2.188.1 的同账号 MiniMax-M4 对照中，默认原生系统提示词生成成功；保留原样 DSH 系统提示词时，替换和官方 append 模式都被拒绝。因此当前修复只纠正错误分类，原样 DSH 提示词下的 MiniMax-M4 生成仍不兼容。
 
