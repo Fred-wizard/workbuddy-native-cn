@@ -65,3 +65,16 @@ test('stale channel stderr cannot turn a successful terminal result into failure
   assert.equal(response.status, 200);
   assert.equal((await response.json()).choices[0].message.content, 'OK');
 });
+
+for (const input of ['validation', 'unknown']) test(`${input} 11128 does not invent an upstream channel accusation`, async (t) => {
+  const { ask } = await setup(t);
+  const response = await ask(input);
+  const payload = await response.json();
+  assert.equal(response.status, 400);
+  assert.equal(payload.error.code, 'upstream_request_rejected');
+  assert.equal(payload.error.upstream_code, 11128);
+  assert.equal(payload.error.retryable, false);
+  assert.doesNotMatch(payload.error.message, /unapproved channel/i);
+  if (input === 'validation') assert.match(payload.error.message, /first message is not system prompt/);
+  else assert.match(payload.error.message, /No rejection reason was provided/);
+});

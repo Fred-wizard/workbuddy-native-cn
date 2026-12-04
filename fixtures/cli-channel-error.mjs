@@ -11,6 +11,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   const errors = {
     string: { errors: [`API Error: 400 ${reason}`] },
     structured: { error: { code: 11128, status: 400, isRetryable: false, message: reason } },
+    validation: { error: { code: 11128, status: 400, isRetryable: false, message: 'first message is not system prompt' } },
+    unknown: { error: { code: 11128, status: 400, isRetryable: false } },
     'stale-rate': { errors: ['429 rate limit'] },
     'stale-auth': { errors: ['401 invalid token'] },
     unrelated: { errors: ['400 unrelated request error'] }
