@@ -81,6 +81,26 @@ async function listRetired(dir, includeResults) {
   return values;
 }
 const resultValue = (r) => ({ id: r.id, content: r.content, isError: r.isError === true });
+function usableCheckpoint(saved, pending, failed, cancelled, retired) {
+  return pending || saved?.sessionId === cancelled?.sessionId || saved?.sessionId === failed?.sessionId ||
+    retired.some((r) => r.sessionId === saved?.sessionId || (saved && r.previousCheckpointDigest === digest(saved)))
+    ? null : saved;
+}
+async function checkResults(dir, results, calls = []) {
+  const retired = (await listRetired(dir, false)).flatMap((round) => round.calls);
+  for (const value of results) {
+    const receipt = await read(receiptFile(dir, value.id));
+    const historical = await read(join(dir, 'history-receipts', digest(value.id) + '.json'));
+    const archived = retired.filter((r) => r.id === value.id);
+    const call = calls.find((c) => c.id === value.id);
+    const inputs = [receipt?.inputDigest, ...archived.map((r) => r.inputDigest)].filter(Boolean);
+    if (call && inputs.some((hash) => hash !== digest({ name: call.name, args: call.args })))
+      throw new StateError('tool_input_conflict', 'The tool ID has different original arguments.');
+    const expected = [receipt?.resultDigest, historical?.resultDigest, ...archived.map((r) => r.resultDigest)].filter(Boolean);
+    if (expected.some((hash) => hash !== digest(resultValue(value))))
+      throw new StateError('tool_result_conflict', 'The same tool ID has a different durable result.');
+  }
+}
 const now = () => new Date().toISOString();
 const transitions = {
   submitting: new Set(['submitting', 'awaiting_tools', 'cli_finished']),
@@ -263,6 +283,8 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
       !failed.tools?.every((id) => complete?.receipts?.includes(id))
         ? failed
         : null;
+    const retired = await listRetired(dir, includeResults);
+    const checkpoint = usableCheckpoint(complete, pending, failed, cancelled, retired);
     const missingEvidence = [];
     if (pending)
       missingEvidence.push(
@@ -283,7 +305,7 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
       key,
       phase:
         pending?.phase ??
-        (recovery ? 'recovered_completed_tools' : complete ? 'completed' : 'absent'),
+        (recovery ? 'recovered_completed_tools' : checkpoint ? 'completed' : retired.length ? 'retired_outcome_unknown' : 'absent'),
       operation: pending
         ? {
             ...pending,
@@ -293,8 +315,8 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
             generation: generation(pending)
           }
         : null,
-      state: evidenceState(pending, receipts) ?? (complete ? 'completed' : 'absent'),
-      checkpoint: complete ? { ...complete, generation: generation(complete) } : null,
+      state: evidenceState(pending, receipts) ?? (checkpoint ? 'completed' : retired.length ? 'retired_outcome_unknown' : 'absent'),
+      checkpoint: checkpoint ? { ...checkpoint, generation: generation(checkpoint) } : null,
       outcomes: {
         failed:
           failed?.phase === 'failed_before_tools'
@@ -324,13 +346,13 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
           }
         : null,
       receipts,
-      retiredRounds: await listRetired(dir, includeResults),
+      retiredRounds: retired,
       writerLock: await writerInfo(dir),
       native: await nativeEvidence(dir, pending ?? complete),
       missingEvidence,
       supportedActions: pending
         ? ['cancel-prepared', 'settle', 'use-recorded-results']
-        : complete
+        : checkpoint?.responseRef
           ? ['replay-completed']
           : []
     };
@@ -338,33 +360,7 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
   return {
     inspect,
     verifyHandoff: (scope, key, results, calls) => transfers.verify(scope, key, results, calls),
-    async checkResults(key, results, calls = []) {
-      const dir = location(root, key);
-      const retired = await listRetired(dir, true);
-      for (const value of results) {
-        const r = await read(receiptFile(dir, value.id));
-        const historical = await read(join(dir, 'history-receipts', digest(value.id) + '.json'));
-        const call = calls.find((c) => c.id === value.id);
-        if (
-          call &&
-          r?.inputDigest &&
-          r.inputDigest !== digest({ name: call.name, args: call.args })
-        )
-          throw new StateError(
-            'tool_input_conflict',
-            'The tool ID has different original arguments.'
-          );
-        const archived = retired.flatMap((round) => round.calls).find((item) => item.id === value.id);
-        if (call && archived?.inputDigest && archived.inputDigest !== digest({ name: call.name, args: call.args }))
-          throw new StateError('tool_input_conflict', 'The retired tool ID has different arguments.');
-        const expected = [r?.resultDigest, historical?.resultDigest, archived?.resultDigest].filter(Boolean);
-        if (expected.some((hash) => hash !== digest(resultValue(value))))
-          throw new StateError(
-            'tool_result_conflict',
-            'The same tool ID has a different durable result.'
-          );
-      }
-    },
+    checkResults: (key, results, calls) => checkResults(location(root, key), results, calls),
     async reconcile(
       key,
       { operationId, expectedGeneration, generation: providedGeneration, action, results, evidence } = {}
@@ -380,7 +376,9 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
         const target = [pending, failed?.phase === 'recovered_completed_tools' ? failed : null]
           .find((value) => value?.id === operationId && generation(value) === ticket.generation);
         const committed = await read(archivePath + '.commit.json');
-        if (committed && prior && digest(prior) === committed.archiveDigest) {
+        if (committed) {
+          if (!prior || digest(prior) !== committed.archiveDigest)
+            throw new StateError('storage_recovery_required', 'The committed legacy archive could not be verified. Preserve its records.');
           if (evidence?.operatorConfirmed !== true || evidence?.writerRetired !== true ||
               prior.sourceDigest !== evidence?.sourceDigest || !Array.isArray(evidence?.calls) ||
               digest(prior.calls.map(({ id, input, result }) => ({ id, input, result }))) !== digest(retirementCalls(evidence.calls)))
@@ -400,14 +398,7 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
             !expected.every((callId) => calls.some((c) => c.id === callId && typeof c.name === 'string' &&
               c.name && c.args && typeof c.args === 'object' && c.result && Array.isArray(c.result.content))))
           throw new StateError('recovery_evidence_missing', 'Explicit retirement evidence and every original tool result are required.');
-        const known = await listReceipts(dir, false);
-        for (const call of calls) {
-          const receipt = known.find((r) => r.id === call.id);
-          if (receipt?.inputDigest && receipt.inputDigest !== digest({ name: call.name, args: call.args }))
-            throw new StateError('tool_input_conflict', 'The original legacy tool arguments conflict.');
-          if (receipt?.resultDigest && receipt.resultDigest !== digest(resultValue({ ...call.result, id: call.id })))
-            throw new StateError('tool_result_conflict', 'The original legacy tool result conflicts.');
-        }
+        await checkResults(dir, retirementCalls(calls).map((c) => c.result), calls);
         const oldCheckpoint = await read(join(dir, 'complete.json'));
         const archive = prior ?? { schemaVersion: 1, nativeOutcome: 'unknown', nativeAcknowledgedAt: null,
           operationDigest: digest(target), original: target, sourceDigest: evidence.sourceDigest,
@@ -445,6 +436,9 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
             'The inspected operation or generation changed.'
           );
         if (action === 'replay-completed') {
+          if (!usableCheckpoint(complete, pending, await read(join(dir, 'failed.json')),
+              await read(join(dir, 'cancelled.json')), await listRetired(dir, false)))
+            throw new StateError('recovery_evidence_missing', 'This checkpoint is outside the current recovery boundary.');
           if (!complete?.responseRef)
             throw new StateError('recovery_evidence_missing', 'No confirmed output is recorded.');
           return { action, response: await read(blobPath(dir, 'responses', complete.responseRef)) };
@@ -626,13 +620,7 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
           await unlink(pending);
           inFlight = null;
         }
-        const checkpoint =
-          inFlight ||
-          saved?.sessionId === cancelled?.sessionId ||
-          saved?.sessionId === failed?.sessionId ||
-          retired.some((r) => r.sessionId === saved?.sessionId || (saved && r.previousCheckpointDigest === digest(saved)))
-            ? null
-            : saved;
+        const checkpoint = usableCheckpoint(saved, inFlight, failed, cancelled, retired);
         let retiredHandle = false;
         async function owned(operation, { cleanup = false } = {}) {
           if (retiredHandle && !cleanup)

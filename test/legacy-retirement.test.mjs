@@ -151,7 +151,7 @@ for (const source of ['history', 'retired']) test(`retirement checks conflicting
     request.evidence.calls[0].result = { content: [{ type: 'text', text: 'different' }], isError: false };
   }
   await assert.rejects(store.reconcile('chat', request), { code: 'tool_result_conflict' });
-  const commits = (await readdir(join(dir, 'retired-rounds')).catch(() => []));
+  const commits = await readdir(join(dir, 'retired-rounds')).catch(() => []);
   assert.equal(commits.filter((name) => name.endsWith('.commit.json')).length, source === 'history' ? 0 : 1);
 });
 
