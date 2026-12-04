@@ -38,7 +38,9 @@ export function provider(site){
             return await bridge(input,{...init,body:raw,authorizeNativeModel},auth);
           }catch(error){
             const safe=error instanceof BridgeError?error:new BridgeError(502,'native_adapter_failed','WorkBuddy request could not be prepared.');
-            return Response.json({type:'error',error:{type:safe.status===429?'rate_limit_error':'api_error',code:safe.code,message:safe.message}},{status:safe.status});
+            return Response.json({type:'error',error:{type:safe.status===429?'rate_limit_error':'api_error',code:safe.code,message:safe.message,
+              ...(safe.upstreamCode!==undefined&&{upstream_code:safe.upstreamCode}),
+              ...(typeof safe.retryable==='boolean'&&{retryable:safe.retryable})}},{status:safe.status});
           }
         }};
       },

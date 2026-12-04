@@ -195,7 +195,9 @@ export function packResponse(req, onCancel) {
       close(Response.json(result));
     },
     error(error){
-      const err={type:error.status===429?'rate_limit_error':'api_error',code:error.code,message:error.message};
+      const err={type:error.status===429?'rate_limit_error':'api_error',code:error.code,message:error.message,
+        ...(error.upstreamCode!==undefined&&{upstream_code:error.upstreamCode}),
+        ...(typeof error.retryable==='boolean'&&{retryable:error.retryable})};
       if(req.stream){closeBlock();emit('error',{type:'error',error:err});close();}
       else close(Response.json({type:'error',error:err},{status:error.status}));
     },

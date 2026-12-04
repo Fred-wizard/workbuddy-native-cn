@@ -31,9 +31,9 @@ function usageDifference(total, previous) {
 }
 
 export class BridgeError extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, { upstreamCode, retryable } = {}) {
     super(message);
-    Object.assign(this,{status,code});
+    Object.assign(this,{status,code,upstreamCode,retryable});
   }
 }
 
@@ -74,6 +74,12 @@ function nativeError(record, stderr) {
   const reported=[record?.result,record?.error?.message,record?.error?.code,...(Array.isArray(record?.errors)?record.errors:[])]
     .filter(x=>typeof x==='string'||typeof x==='number').join(' ');
   const details=record?reported:String(stderr??'');
+  if (record && (/\b11128\b/.test(details) ||
+      /\b400\b/.test(details) && /Illegal API invocation from an unapproved channel/i.test(details))) {
+    return new BridgeError(400,'upstream_channel_rejected',
+      'WorkBuddy rejected this request: Illegal API invocation from an unapproved channel (upstream 11128). This request is not retryable.',
+      {upstreamCode:11128,retryable:false});
+  }
   if (/\b14018\b|(?:credits|quota).{0,20}exhausted/i.test(details)) {
     return new BridgeError(429,'upstream_quota','WorkBuddy reported exhausted credits or model quota.');
   }
@@ -371,7 +377,7 @@ class NativeSession {
     if(item.is_error||item.subtype!=='success'){
       const error=nativeError(item,this.stderr);
       if(this.store&&this.operation){
-        this.completing=true;this.operation.nativeEvidence={kind:'cli_result_error',code:error.code,status:error.status,observedAt:new Date().toISOString(),receiptAcknowledgement:null};
+        this.completing=true;this.operation.nativeEvidence={kind:'cli_result_error',code:error.code,status:error.status,upstreamCode:error.upstreamCode,retryable:error.retryable,observedAt:new Date().toISOString(),receiptAcknowledgement:null};
         await this.store.record(this.operation);if(error.code==='upstream_quota')await this.store.quotaHandoff(this.operation);this.completing=false;
       }
       return this.fail(error,true);
@@ -442,7 +448,7 @@ class NativeSession {
   }
   fail(error,confirmedTerminal=false){
     if(this.closed)return;
-    if(confirmedTerminal&&this.operation)this.operation.nativeEvidence={kind:'cli_result_error',code:error.code,status:error.status,observedAt:new Date().toISOString(),receiptAcknowledgement:null};
+    if(confirmedTerminal&&this.operation)this.operation.nativeEvidence={kind:'cli_result_error',code:error.code,status:error.status,upstreamCode:error.upstreamCode,retryable:error.retryable,observedAt:new Date().toISOString(),receiptAcknowledgement:null};
     if(confirmedTerminal&&error.code==='upstream_quota') this.manager.quotaEnded.add(this.key);
     this.view?.error(error);
     const beforeTools=this.operation?.phase==='submitting'
