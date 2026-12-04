@@ -74,10 +74,18 @@ function nativeError(record, stderr) {
   const reported=[record?.result,record?.error?.message,record?.error?.code,...(Array.isArray(record?.errors)?record.errors:[])]
     .filter(x=>typeof x==='string'||typeof x==='number').join(' ');
   const details=record?reported:String(stderr??'');
-  if (record && (/\b11128\b/.test(details) ||
-      /\b400\b/.test(details) && /Illegal API invocation from an unapproved channel/i.test(details))) {
+  if (record && /Illegal API invocation from an unapproved channel/i.test(details) &&
+      (/\b11128\b/.test(details) || /\b400\b/.test(details))) {
     return new BridgeError(400,'upstream_channel_rejected',
       'WorkBuddy rejected this request: Illegal API invocation from an unapproved channel (upstream 11128). This request is not retryable.',
+      {upstreamCode:11128,retryable:false});
+  }
+  if (record && /\b11128\b/.test(details)) {
+    const reason=[record.error?.message,...(Array.isArray(record.errors)?record.errors:[]),record.result]
+      .find(value=>typeof value==='string'&&value.trim()&&!/^\s*11128\s*$/.test(value))
+      ?.replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,240);
+    return new BridgeError(400,'upstream_request_rejected',
+      'WorkBuddy rejected this request (upstream 11128). '+(reason||'No rejection reason was provided.')+' This request is not retryable.',
       {upstreamCode:11128,retryable:false});
   }
   if (/\b14018\b|(?:credits|quota).{0,20}exhausted/i.test(details)) {
