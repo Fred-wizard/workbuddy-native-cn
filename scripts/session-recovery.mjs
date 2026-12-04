@@ -11,7 +11,7 @@ const option = (name) => {
 };
 if (command === '--help' || !command) {
   console.log(
-    'session-recovery inspect|reconcile --site workbuddy|workbuddy-ai --key <state-key> [--root <state-root>] [--operation <id> --generation <id> --action cancel-prepared|settle|use-recorded-results|replay-completed] [--results <private-json-file>] [--include-results]'
+    'session-recovery inspect|reconcile --site workbuddy|workbuddy-ai --key <state-key> [--root <state-root>] [--operation <id> --generation <id> --action cancel-prepared|settle|use-recorded-results|replay-completed|retire-unknown] [--results <private-json-file>] [--evidence <private-json-file>] [--include-results]'
   );
   process.exit(0);
 }
@@ -38,6 +38,7 @@ try {
       operationId: option('--operation'),
       generation: option('--generation'),
       action: option('--action'),
+      ...(option('--evidence') ? { evidence: JSON.parse(await readFile(option('--evidence'), 'utf8')) } : {}),
       ...(option('--results')
         ? { results: JSON.parse(await readFile(option('--results'), 'utf8')) }
         : {})

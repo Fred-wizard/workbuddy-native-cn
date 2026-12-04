@@ -48,6 +48,38 @@ async function configuration(dir, operation) {
     );
   return value;
 }
+const retirementId = (operation) => digest({ operationId: operation.id, generation: generation(operation) });
+const retirementCalls = (calls) => calls.map((c) => ({ id: c.id, input: { name: c.name, args: c.args },
+  result: resultValue({ ...c.result, id: c.id }) })).sort((a, b) => a.id.localeCompare(b.id));
+async function retirementArchive(dir, operation) {
+  if (!operation) return null;
+  const id = retirementId(operation), path = join(dir, 'retired-rounds', id);
+  const commit = await read(path + '.commit.json');
+  if (!commit) return null;
+  const archive = await read(path + '.json');
+  if (!archive || digest(archive) !== commit.archiveDigest || archive.operationDigest !== digest(operation))
+    throw new StateError('storage_recovery_required', 'The legacy retirement archive could not be verified.');
+  return archive;
+}
+async function listRetired(dir, includeResults) {
+  const folder = join(dir, 'retired-rounds');
+  const files = await readdir(folder).catch((e) => { if (e.code === 'ENOENT') return []; throw e; });
+  const values = [];
+  for (const file of files.filter((name) => name.endsWith('.commit.json'))) {
+    const commit = await read(join(folder, file));
+    const archive = await read(join(folder, file.replace('.commit.json', '.json')));
+    if (!archive || digest(archive) !== commit?.archiveDigest)
+      throw new StateError('storage_recovery_required', 'The legacy retirement archive could not be verified.');
+    values.push({ operationId: archive.original.id, generation: generation(archive.original),
+      sessionId: archive.original.sessionId, nativeOutcome: 'unknown', status: 'retired_outcome_unknown',
+      nativeAcknowledgedAt: null, sourceDigest: archive.sourceDigest, retiredAt: archive.retiredAt,
+      previousCheckpointDigest: archive.checkpointDigest,
+      jobIds: archive.jobIds, calls: archive.calls.map((call) => ({ id: call.id,
+        inputDigest: call.inputDigest, resultDigest: call.resultDigest,
+        ...(includeResults ? { input: call.input, result: call.result } : {}) })) });
+  }
+  return values;
+}
 const resultValue = (r) => ({ id: r.id, content: r.content, isError: r.isError === true });
 const now = () => new Date().toISOString();
 const transitions = {
@@ -216,8 +248,9 @@ async function nativeEvidence(dir, operation) {
 export function createSessionStore(root, { fault = async () => {} } = {}) {
   const transfers = createTransfers(root, { read, replace, digest });
   const inspect = async (key, { includeResults = false } = {}) => {
-    const dir = location(root, key),
-      pending = await read(join(dir, 'pending.json'));
+    const dir = location(root, key);
+    let pending = await read(join(dir, 'pending.json'));
+    if (await retirementArchive(dir, pending)) pending = null;
     const complete = await read(join(dir, 'complete.json')).catch((e) => {
       if (pending) return null;
       throw e;
@@ -226,7 +259,7 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
     const failed = await read(join(dir, 'failed.json')),
       cancelled = await read(join(dir, 'cancelled.json'));
     const recovery =
-      failed?.phase === 'recovered_completed_tools' &&
+      failed?.phase === 'recovered_completed_tools' && !(await retirementArchive(dir, failed)) &&
       !failed.tools?.every((id) => complete?.receipts?.includes(id))
         ? failed
         : null;
@@ -291,6 +324,7 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
           }
         : null,
       receipts,
+      retiredRounds: await listRetired(dir, includeResults),
       writerLock: await writerInfo(dir),
       native: await nativeEvidence(dir, pending ?? complete),
       missingEvidence,
@@ -306,6 +340,7 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
     verifyHandoff: (scope, key, results, calls) => transfers.verify(scope, key, results, calls),
     async checkResults(key, results, calls = []) {
       const dir = location(root, key);
+      const retired = await listRetired(dir, true);
       for (const value of results) {
         const r = await read(receiptFile(dir, value.id));
         const historical = await read(join(dir, 'history-receipts', digest(value.id) + '.json'));
@@ -319,8 +354,11 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
             'tool_input_conflict',
             'The tool ID has different original arguments.'
           );
-        const expected = r?.resultDigest ?? historical?.resultDigest;
-        if (expected && expected !== digest(resultValue(value)))
+        const archived = retired.flatMap((round) => round.calls).find((item) => item.id === value.id);
+        if (call && archived?.inputDigest && archived.inputDigest !== digest({ name: call.name, args: call.args }))
+          throw new StateError('tool_input_conflict', 'The retired tool ID has different arguments.');
+        const expected = [r?.resultDigest, historical?.resultDigest, archived?.resultDigest].filter(Boolean);
+        if (expected.some((hash) => hash !== digest(resultValue(value))))
           throw new StateError(
             'tool_result_conflict',
             'The same tool ID has a different durable result.'
@@ -329,9 +367,67 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
     },
     async reconcile(
       key,
-      { operationId, expectedGeneration, generation: providedGeneration, action, results } = {}
+      { operationId, expectedGeneration, generation: providedGeneration, action, results, evidence } = {}
     ) {
       const dir = location(root, key);
+      if (action === 'retire-unknown') return withWriter(dir, async () => {
+        const ticket = { id: operationId, generation: expectedGeneration ?? providedGeneration };
+        const id = digest({ operationId, generation: ticket.generation });
+        const archivePath = join(dir, 'retired-rounds', id);
+        const prior = await read(archivePath + '.json');
+        const pending = await read(join(dir, 'pending.json'));
+        const failed = await read(join(dir, 'failed.json'));
+        const target = [pending, failed?.phase === 'recovered_completed_tools' ? failed : null]
+          .find((value) => value?.id === operationId && generation(value) === ticket.generation);
+        const committed = await read(archivePath + '.commit.json');
+        if (committed && prior && digest(prior) === committed.archiveDigest) {
+          if (evidence?.operatorConfirmed !== true || evidence?.writerRetired !== true ||
+              prior.sourceDigest !== evidence?.sourceDigest || !Array.isArray(evidence?.calls) ||
+              digest(prior.calls.map(({ id, input, result }) => ({ id, input, result }))) !== digest(retirementCalls(evidence.calls)))
+            throw new StateError('recovery_conflict', 'The committed retirement evidence changed.');
+          if (target && pending === target) await unlink(join(dir, 'pending.json'));
+          return { action, nativeOutcome: 'unknown', operationId, generation: ticket.generation };
+        }
+        if (!target) throw new StateError('recovery_conflict', 'The inspected legacy operation changed.');
+        if (target.schemaVersion === 2 || target.owner || target.configurationRef)
+          throw new StateError('recovery_evidence_missing', 'This intervention is only for legacy records without a writer or configuration.');
+        const calls = evidence?.calls;
+        const expected = target.tools ?? [];
+        if (evidence?.operatorConfirmed !== true || evidence?.writerRetired !== true ||
+            !/^[a-f0-9]{64}$/.test(evidence?.sourceDigest ?? '') || !Array.isArray(calls) ||
+            !Array.isArray(expected) || new Set(expected).size !== expected.length ||
+            calls.length !== expected.length || new Set(calls.map((c) => c.id)).size !== calls.length ||
+            !expected.every((callId) => calls.some((c) => c.id === callId && typeof c.name === 'string' &&
+              c.name && c.args && typeof c.args === 'object' && c.result && Array.isArray(c.result.content))))
+          throw new StateError('recovery_evidence_missing', 'Explicit retirement evidence and every original tool result are required.');
+        const known = await listReceipts(dir, false);
+        for (const call of calls) {
+          const receipt = known.find((r) => r.id === call.id);
+          if (receipt?.inputDigest && receipt.inputDigest !== digest({ name: call.name, args: call.args }))
+            throw new StateError('tool_input_conflict', 'The original legacy tool arguments conflict.');
+          if (receipt?.resultDigest && receipt.resultDigest !== digest(resultValue({ ...call.result, id: call.id })))
+            throw new StateError('tool_result_conflict', 'The original legacy tool result conflicts.');
+        }
+        const oldCheckpoint = await read(join(dir, 'complete.json'));
+        const archive = prior ?? { schemaVersion: 1, nativeOutcome: 'unknown', nativeAcknowledgedAt: null,
+          operationDigest: digest(target), original: target, sourceDigest: evidence.sourceDigest,
+          checkpoint: oldCheckpoint, checkpointDigest: oldCheckpoint ? digest(oldCheckpoint) : null,
+          contextEvidence: evidence.contextEvidence ?? null,
+          retiredAt: now(), jobIds: Array.isArray(evidence.jobIds) ? evidence.jobIds : [],
+          calls: retirementCalls(calls).map((c) => ({ ...c,
+            inputDigest: digest(c.input), resultDigest: digest(c.result) })) };
+        if (archive.operationDigest !== digest(target) || archive.sourceDigest !== evidence.sourceDigest ||
+            digest(archive.calls.map((c) => ({ id: c.id, input: c.input, result: c.result }))) !==
+            digest(retirementCalls(calls)))
+          throw new StateError('recovery_conflict', 'The retirement evidence changed during recovery.');
+        await mkdir(join(dir, 'retired-rounds'), { recursive: true, mode: 0o700 });
+        if (!prior) await createFile(archivePath + '.json', archive);
+        await fault({ point: 'retirement_after_archive', operationId });
+        await replace(archivePath + '.commit.json', { archiveDigest: digest(archive) });
+        await fault({ point: 'retirement_after_commit', operationId });
+        if (pending === target) await unlink(join(dir, 'pending.json'));
+        return { action, nativeOutcome: 'unknown', operationId, generation: ticket.generation };
+      });
       if (!(await read(join(dir, 'pending.json'))) && !(await read(join(dir, 'complete.json'))))
         throw new StateError('recovery_conflict', 'The inspected operation no longer exists.');
       return withWriter(dir, async () => {
@@ -505,6 +601,8 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
           if (inFlight) return null;
           throw e;
         });
+        if (await retirementArchive(dir, inFlight)) { await unlink(pending); inFlight = null; }
+        const retired = await listRetired(dir, false);
         const committed =
           inFlight?.phase === 'cli_finished' &&
           saved?.version === 1 &&
@@ -531,12 +629,13 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
         const checkpoint =
           inFlight ||
           saved?.sessionId === cancelled?.sessionId ||
-          saved?.sessionId === failed?.sessionId
+          saved?.sessionId === failed?.sessionId ||
+          retired.some((r) => r.sessionId === saved?.sessionId || (saved && r.previousCheckpointDigest === digest(saved)))
             ? null
             : saved;
-        let retired = false;
+        let retiredHandle = false;
         async function owned(operation, { cleanup = false } = {}) {
-          if (retired && !cleanup)
+          if (retiredHandle && !cleanup)
             throw new StateError('stale_generation', 'This storage handle was retired.');
           const current = await read(pending);
           if (!same(current, operation))
@@ -553,7 +652,7 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
           return current;
         }
         const recovery =
-          failed?.phase === 'recovered_completed_tools' &&
+          failed?.phase === 'recovered_completed_tools' && !(await retirementArchive(dir, failed)) &&
           !failed.tools?.every((id) => saved?.receipts?.includes(id))
             ? failed
             : null;
@@ -617,7 +716,7 @@ export function createSessionStore(root, { fault = async () => {} } = {}) {
               return true;
             }),
           retire: (operation, reason = 'bridge_closed') => {
-            retired = true;
+            retiredHandle = true;
             return withWriter(dir, async () => {
               const current = await read(pending);
               if (!same(current, operation) || current.owner?.token !== token) return false;

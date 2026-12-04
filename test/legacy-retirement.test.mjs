@@ -4,6 +4,9 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSessionStore, digest } from '../src/session-store.mjs';
+import { createNativeBridge } from '../src/native.mjs';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
 const result = { content: [{ type: 'text', text: 'already executed' }], isError: false };
 async function setup(t, phase = 'recovered_completed_tools', fault) {
@@ -42,6 +45,8 @@ for (const phase of ['submitting', 'recovered_completed_tools']) {
     await reopened.reserve(fresh);
     assert.equal((await store.reconcile('chat', request)).nativeOutcome, 'unknown');
     assert.equal((await store.inspect('chat')).operation.id, 'fresh');
+    await assert.rejects(store.reconcile('chat', { ...request, evidence: { ...request.evidence, sourceDigest: 'b'.repeat(64) } }),
+      { code: 'recovery_conflict' });
     await reopened.retire(fresh);
   });
 }
@@ -64,6 +69,18 @@ test('legacy retirement cannot guess missing results, ignore operator evidence o
   assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), operation);
 });
 
+test('the legacy compatibility entry cannot retire a schema-v2 round or ignore changed original arguments', async (t) => {
+  const { store, request, file, operation, dir } = await setup(t);
+  await writeFile(file, JSON.stringify({ ...operation, schemaVersion: 2 }));
+  await assert.rejects(store.reconcile('chat', { ...request, generation: 'legacy-' + digest({ ...operation, schemaVersion: 2 }) }),
+    { code: 'recovery_evidence_missing' });
+  await writeFile(file, JSON.stringify(operation));
+  await mkdir(join(dir, 'receipts'));
+  await writeFile(join(dir, 'receipts', digest('old-call') + '.json'), JSON.stringify({ id: 'old-call',
+    inputDigest: digest({ name: 'read_marker', args: { path: 'other' } }) }));
+  await assert.rejects(store.reconcile('chat', request), { code: 'tool_input_conflict' });
+});
+
 for (const point of ['retirement_after_archive', 'retirement_after_commit']) {
   test(`retirement interrupted at ${point} is conditional and repeatable`, async (t) => {
     let stopped = false;
@@ -77,3 +94,44 @@ for (const point of ['retirement_after_archive', 'retirement_after_commit']) {
     assert.equal(inspected.retiredRounds.length, 1);
   });
 }
+
+for (const site of ['workbuddy', 'workbuddy-ai']) test(`${site} opens a fresh generation with retired results only as history`, async (t) => {
+  const { root, dir, file, operation, evidence } = await setup(t);
+  const auth = { type: 'oauth', uid: 'legacy-owner', access: 'fixture',
+    domain: site === 'workbuddy' ? 'www.workbuddy.cn' : 'www.workbuddy.ai' };
+  const scope = 'legacy-chat';
+  const key = createHash('sha256').update(JSON.stringify([site, auth.uid, auth.domain, auth.enterpriseId, scope])).digest('hex');
+  const nativeDir = join(root, key);
+  await mkdir(nativeDir);
+  await writeFile(join(nativeDir, 'failed.json'), await readFile(file));
+  const store = createSessionStore(root);
+  const request = { action: 'retire-unknown', operationId: operation.id, generation: 'legacy-' + digest(operation), evidence };
+  await store.reconcile(key, request);
+  const trace = [];
+  const bridge = createNativeBridge(site, { stateRoot: root, trace: (event) => trace.push(event),
+    cli: () => fileURLToPath(new URL('../fixtures/cli-tool-round.mjs', import.meta.url)) });
+  t.after(() => bridge.close());
+  await assert.rejects(bridge.reconcile({ auth, sessionId: scope, ...request }), { code: 'local_recovery_required' });
+  const messages = [{ role: 'user', content: 'Old request' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'old-call', type: 'function',
+      function: { name: 'read_marker', arguments: '{"path":"old"}' } }] },
+    { role: 'tool', tool_call_id: 'old-call', content: result.content },
+    { role: 'user', content: 'New ordinary turn' }];
+  const response = await bridge('http://fixture.invalid/v1/chat/completions', {
+    headers: { 'x-magpie-workbuddy-session': scope }, body: JSON.stringify({ model: 'new_model',
+      tools: [{ type: 'function', function: { name: 'read_marker' } }], messages,
+      max_tokens: 512, reasoning_effort: 'low' })
+  }, auth);
+  const output = JSON.parse((await response.json()).choices[0].message.content);
+  assert.equal(output.model, 'new_model');
+  assert.equal(output.maxTokens, '512');
+  assert.notEqual(output.nativeId, operation.sessionId);
+  assert.equal(trace.filter((e) => e.event === 'tool_call_exposed').length, 0);
+  assert.equal(trace.filter((e) => e.event === 'cli_input_written').length, 1);
+  assert.equal((await bridge.inspect({ auth, sessionId: scope })).retiredRounds[0].nativeOutcome, 'unknown');
+  await bridge.close();
+  const retired = await store.inspect(key);
+  assert.equal(retired.retiredRounds[0].calls[0].result, undefined);
+  await assert.rejects(store.checkResults(key, [{ id: 'old-call', content: [{ type: 'text', text: 'changed' }] }]),
+    { code: 'tool_result_conflict' });
+});

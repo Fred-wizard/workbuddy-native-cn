@@ -104,3 +104,30 @@ Transfer records do not allow reading another credential's payload. Other tenant
 A missing private result blob is reported by inspection. An equal retransmission can reconstruct it from its established digest. A corrupt referenced payload remains a storage-recovery error and does not erase the fact of a previous local forward.
 
 The controlled authentication recovery case keeps the old CLI credential during a live tool wait, returns a fixture 401 after the result is delivered, inspects the durable auth failure and result, then conditionally reuses that result with a refreshed token for the same UID and the original configuration. The external executor log stays at one action. This verifies the error/recovery contract; it does not establish real token-expiry behavior or a seamless account-refresh protocol.
+# One-time compatibility for retired legacy runtimes
+
+Legacy records may lack both a writer identity and the original configuration. They remain blocked by default. A missing snapshot must never be reconstructed from the new request. A native assistant message with `status=completed` does not establish that the whole round ended.
+
+After independently verifying that the old CLI runtime has stopped and matching every exposed tool call to an executed result, an operator can explicitly retire this unknown generation using the local recovery command. This is a new-generation boundary, not confirmation of success, failure, cancellation or native tool acknowledgement. It does not stop existing external jobs or run any tools.
+
+`reconcile --action retire-unknown --operation <id> --generation <legacy-fingerprint> --evidence <private-json-file>` accepts the operation and generation from `inspect`. The evidence file contains:
+
+```json
+{
+  "operatorConfirmed": true,
+  "writerRetired": true,
+  "sourceDigest": "64 lowercase hexadecimal characters identifying the independently verified evidence snapshot",
+  "calls": [
+    {"id":"original-call-id","name":"original_tool","args":{},"result":{"content":[{"type":"text","text":"exact recorded result"}],"isError":false}}
+  ],
+  "jobIds": ["existing-job-id"],
+  "contextEvidence": {"optional": "additional private observations, including previously answered questions"}
+}
+```
+
+`calls` must match the legacy record's complete outstanding tool batch exactly, including arguments and normalized result payloads. A legacy submitting record without tools requires an empty array. Existing receipt digests are checked. The source digest and `writerRetired` are operator attestations backed by external observations; they are not generated proof of an upstream outcome. This intervention is unavailable through the HTTP recovery endpoint or the native bridge API and cannot apply to schema-v2 records.
+
+The command archives the original marker, previous checkpoint, tool inputs and results, evidence fingerprint and job IDs in the private `retired-rounds` directory. It writes an archive commit before clearing the exact matching pending marker. Interrupted operations retry with the same operation, generation and evidence; a stale retry never clears a newer round. Inspection retains `retired_outcome_unknown`, `nativeOutcome=unknown` and a null acknowledgement. Result payloads remain private unless `--include-results` is requested.
+
+The next generation uses a fresh native session ID and the new request's configuration. Verified old results are historical context only, never new relay receipts; conflicting retransmissions still fail. The bridge does not automatically replay old actions. A later model can independently propose a new tool action, so this procedure does not promise exactly-once external effects or zero duplicate upstream billing. Unresolved native actions and live job IDs must remain available for human reconciliation.
+
