@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSessionStore, digest } from '../src/session-store.mjs';
@@ -134,4 +134,55 @@ for (const site of ['workbuddy', 'workbuddy-ai']) test(`${site} opens a fresh ge
   assert.equal(retired.retiredRounds[0].calls[0].result, undefined);
   await assert.rejects(store.checkResults(key, [{ id: 'old-call', content: [{ type: 'text', text: 'changed' }] }]),
     { code: 'tool_result_conflict' });
+});
+
+for (const source of ['history', 'retired']) test(`retirement checks conflicting ${source} result evidence before committing`, async (t) => {
+  const { store, request, dir, file, operation } = await setup(t);
+  if (source === 'history') {
+    await mkdir(join(dir, 'history-receipts'));
+    await writeFile(join(dir, 'history-receipts', digest('old-call') + '.json'), JSON.stringify({ id: 'old-call',
+      resultDigest: digest({ id: 'old-call', content: [{ type: 'text', text: 'different' }], isError: false }) }));
+  } else {
+    await store.reconcile('chat', request);
+    const changed = { ...operation, id: 'another-old-operation' };
+    await writeFile(file, JSON.stringify(changed));
+    request.operationId = changed.id;
+    request.generation = 'legacy-' + digest(changed);
+    request.evidence.calls[0].result = { content: [{ type: 'text', text: 'different' }], isError: false };
+  }
+  await assert.rejects(store.reconcile('chat', request), { code: 'tool_result_conflict' });
+  const commits = (await readdir(join(dir, 'retired-rounds')).catch(() => []));
+  assert.equal(commits.filter((name) => name.endsWith('.commit.json')).length, source === 'history' ? 0 : 1);
+});
+
+for (const damage of ['commit-mismatch', 'archive-missing']) test(`committed retirement with ${damage} is held without rewriting evidence`, async (t) => {
+  let stopped = false;
+  const { store, request, dir, file } = await setup(t, 'submitting', async (event) => {
+    if (event.point === 'retirement_after_commit' && !stopped) { stopped = true; throw Object.assign(Error('injected'), { code: 'EIO' }); }
+  });
+  await assert.rejects(store.reconcile('chat', request), { code: 'EIO' });
+  const folder = join(dir, 'retired-rounds');
+  const commitFile = join(folder, (await readdir(folder)).find((name) => name.endsWith('.commit.json')));
+  if (damage === 'commit-mismatch') await writeFile(commitFile, JSON.stringify({ archiveDigest: 'f'.repeat(64) }));
+  else await unlink(commitFile.replace('.commit.json', '.json'));
+  const before = await readFile(commitFile, 'utf8');
+  await assert.rejects(store.reconcile('chat', request), { code: 'storage_recovery_required' });
+  assert.equal(await readFile(commitFile, 'utf8'), before);
+  assert.ok(await readFile(file));
+});
+
+test('inspection and replay exclude the checkpoint from before the explicit retirement boundary', async (t) => {
+  const { store, request, dir } = await setup(t);
+  const checkpoint = { version: 1, operationId: 'previous', sessionId: 'previous-native', receipts: [], responseRef: 'b'.repeat(64) };
+  await writeFile(join(dir, 'complete.json'), JSON.stringify(checkpoint));
+  await mkdir(join(dir, 'responses'));
+  await writeFile(join(dir, 'responses', checkpoint.responseRef + '.json'), JSON.stringify({ model: 'previous-model', reason: 'stop', blocks: [] }));
+  await store.reconcile('chat', request);
+  const inspected = await store.inspect('chat');
+  assert.equal(inspected.checkpoint, null);
+  assert.equal(inspected.state, 'retired_outcome_unknown');
+  assert.ok(!inspected.supportedActions.includes('replay-completed'));
+  assert.equal((await store.open('chat')).checkpoint, null);
+  await assert.rejects(store.reconcile('chat', { action: 'replay-completed', operationId: checkpoint.operationId,
+    generation: 'legacy-' + digest(checkpoint) }), { code: 'recovery_evidence_missing' });
 });
